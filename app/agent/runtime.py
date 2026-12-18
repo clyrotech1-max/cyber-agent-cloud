@@ -230,9 +230,12 @@ class AgentRuntime:
                     if on_partial:
                         on_partial(partial)
             try:
+                # v0.7.3: hedged race - if the primary model gives no
+                # first text in ~900ms, a second stream races it; first
+                # text wins. Partial/label/memory handling unchanged.
                 raw, model = await stream(
                     prompt, timeout=15, max_output_tokens=700,
-                    json_mode=True, on_text=_on_raw)
+                    json_mode=True, on_text=_on_raw, hedge=True)
             except Exception:
                 raw, model = None, None  # fall back below, never lose reply
         if not raw:
