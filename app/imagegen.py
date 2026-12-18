@@ -1,4 +1,4 @@
-"""Image generation (v0.7.11): optional OpenAI GPT Image first when OPENAI_API_KEY set (later), prompt enrichment via Gemini text, then Gemini image models first (existing server
+"""Image generation (v0.7.12): optional OpenAI GPT Image first when OPENAI_API_KEY set (later), prompt enrichment via Gemini text, then Gemini image models first (existing server
 key), then free Pollinations (retries on its shared-IP rate limit), then
 anonymous AI Horde. Honest failure - never a fake image. Free-tier Gemini
 image quota may be 0 / billing-gated and Pollinations rate-limits shared
@@ -191,6 +191,42 @@ async def _openai_image(prompt, aspect, timeout=120):
         raise RuntimeError("OpenAI returned no image")
     return _validate_image(base64.b64decode(b64), "OpenAI"), "OpenAI GPT Image"
 
+CLOUDFLARE_MODEL = "@cf/black-forest-labs/flux-1-schnell"
+
+
+async def _cloudflare_image(prompt, aspect, timeout=90):
+    """Cloudflare Workers AI FLUX.1 schnell (free tier). Only runs when
+    CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN are set; else skipped."""
+    account = _env_key("CLOUDFLARE_ACCOUNT_ID")
+    token = _env_key("CLOUDFLARE_API_TOKEN")
+    if not account or not token:
+        raise RuntimeError("no Cloudflare credentials (skipped)")
+    url = (f"https://api.cloudflare.com/client/v4/accounts/{account}"
+           f"/ai/run/{CLOUDFLARE_MODEL}")
+    async with httpx.AsyncClient(trust_env=False) as client:
+        r = await client.post(
+            url,
+            headers={"Authorization": f"Bearer {token}",
+                     "Content-Type": "application/json"},
+            json={"prompt": prompt, "steps": 8},
+            timeout=timeout)
+    if r.status_code != 200:
+        raise RuntimeError(f"Cloudflare image HTTP {r.status_code}")
+    data = r.content or b""
+    if _magic_ok(data):
+        return _validate_image(data, "Cloudflare"), "Cloudflare FLUX (free)"
+    # JSON envelope: {"result": {"image": "<base64>"}, "success": true}
+    try:
+        j = r.json() or {}
+    except Exception:
+        raise RuntimeError("Cloudflare returned unreadable data")
+    result = j.get("result") or {}
+    b64 = result.get("image") if isinstance(result, dict) else None
+    if not b64:
+        raise RuntimeError("Cloudflare returned no image")
+    raw = str(b64).split(",", 1)[-1] if str(b64).startswith("data:") else str(b64)
+    return _validate_image(base64.b64decode(raw), "Cloudflare"), "Cloudflare FLUX (free)"
+
 
 def _retry_after_seconds(resp, default=47):
     """Retry-After header (seconds or HTTP-date), else body text."""
@@ -267,7 +303,7 @@ async def _horde_image(prompt, aspect, timeout=30,
     """AI Horde anonymous generation. Slow but genuinely free; last resort."""
     w, h = HORDE_ASPECTS.get(aspect, HORDE_ASPECTS["1:1"])
     headers = {"apikey": "0000000000",
-               "Client-Agent": "Avin:0.7.11:avin",
+               "Client-Agent": "Avin:0.7.12:avin",
                "Content-Type": "application/json"}
     payload = {"prompt": prompt + " ### " + NEGATIVE_PROMPT,
                "params": {"width": w, "height": h, "steps": 25, "n": 1, "cfg_scale": 7},
@@ -320,7 +356,7 @@ async def _horde_image(prompt, aspect, timeout=30,
 
 async def generate_image(api_key, prompt, aspect="1:1", edit_images=None):
     """Returns {dataUrl, prompt, aspect, provider}. Raises on total failure.
-    Chain: Gemini -> Pollinations -> AI Horde. Edit requests only work via
+    Chain: OpenAI (if key) -> Gemini -> Cloudflare -> Pollinations -> AI Horde. Edit requests only work via
     Gemini; fallbacks cannot edit, said honestly. User-facing errors stay
     friendly Roman Urdu - raw provider/HTTP detail stays in server logs."""
     aspect = aspect if aspect in ASPECTS else "1:1"
@@ -343,14 +379,19 @@ async def generate_image(api_key, prompt, aspect="1:1", edit_images=None):
                 "wo is waqt available nahi. Nayi image banana phir bhi chalega, "
                 "bas 'image banao: ...' likh do.")
         try:
-            data, provider = await _pollinations_image(rich, aspect, enhance=not enriched)
+            data, provider = await _cloudflare_image(rich, aspect)
         except Exception:
+            data = provider = None
+        if data is None:
             try:
-                data, provider = await _horde_image(rich, aspect)
+                data, provider = await _pollinations_image(rich, aspect, enhance=not enriched)
             except Exception:
-                raise RuntimeError(
-                    "teeno free image services is waqt busy hain, is liye image "
-                    "nahi ban saki. Thodi dair baad phir try karo — wahi prompt "
-                    "dobara bhej dena, ban jayegi.")
+                try:
+                    data, provider = await _horde_image(rich, aspect)
+                except Exception:
+                    raise RuntimeError(
+                        "free image services is waqt busy hain, is liye image "
+                        "nahi ban saki. Thodi dair baad phir try karo — wahi prompt "
+                        "dobara bhej dena, ban jayegi.")
     return {"dataUrl": _downscale_data_url(data), "prompt": prompt,
             "aspect": aspect, "provider": provider}
