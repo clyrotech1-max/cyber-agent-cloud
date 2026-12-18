@@ -1,19 +1,31 @@
-"""Image generation (v0.7.7): Gemini image models first (existing server
-key), free Pollinations fallback. Honest failure - never a fake image.
-Free-tier Gemini image quota may be 0 / billing-gated; that is exactly
-why the fallback exists. Which provider served is reported to the UI."""
+"""Image generation (v0.7.8): Gemini image models first (existing server
+key), then free Pollinations (retries on its shared-IP rate limit), then
+anonymous AI Horde. Honest failure - never a fake image. Free-tier Gemini
+image quota may be 0 / billing-gated and Pollinations rate-limits shared
+hosting IPs; that is exactly why the chain exists. Which provider served
+is reported to the UI."""
 import base64
 import io
 import asyncio
 import random
 import re
+import time
 import urllib.parse
+from email.utils import parsedate_to_datetime
+from datetime import datetime, timezone
 
 import httpx
 
 GEMINI_IMAGE_MODELS = ["gemini-3.1-flash-lite-image", "gemini-3.1-flash-image"]
 ASPECTS = {"1:1": (1024, 1024), "16:9": (1280, 720), "9:16": (720, 1280)}
+# AI Horde anonymous workers are happier at <=768px on the long side.
+HORDE_ASPECTS = {"1:1": (768, 768), "16:9": (768, 432), "9:16": (432, 768)}
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
+POLLINATIONS_RETRIES = 3          # retries after the first attempt
+POLLINATIONS_MAX_WAIT_S = 90      # total Retry-after waiting budget
+HORDE_MAX_WAIT_S = 150
+HORDE_POLL_INTERVAL_S = 5
+_sleep = asyncio.sleep            # seam for tests
 
 _IMAGE_PATTERNS = [
     r"\b(generate|create|make|draw|design|render)\b.{0,24}\b(image|picture|photo|illustration|artwork|poster|logo|wallpaper)\b",
@@ -111,37 +123,152 @@ async def _gemini_image(api_key, prompt, aspect, edit_images=None, timeout=60):
     raise RuntimeError("Gemini image unavailable: " + " | ".join(errors))
 
 
+def _validate_image(data, provider):
+    if not data or not _magic_ok(data):
+        raise RuntimeError(f"{provider} did not return an image")
+    if len(data) > MAX_IMAGE_BYTES:
+        raise RuntimeError(f"{provider} image too large")
+    return data
+
+
+def _retry_after_seconds(resp, default=47):
+    """Retry-After header (seconds or HTTP-date), else body text."""
+    raw = ""
+    try:
+        raw = resp.headers.get("retry-after") or resp.headers.get("Retry-After") or ""
+    except Exception:
+        pass
+    raw = str(raw).strip()
+    if raw.isdigit():
+        return max(0, int(raw))
+    if raw:
+        try:
+            when = parsedate_to_datetime(raw)
+            if when is not None:
+                if when.tzinfo is None:
+                    when = when.replace(tzinfo=timezone.utc)
+                return max(0, int((when - datetime.now(timezone.utc)).total_seconds()))
+        except Exception:
+            pass
+    m = re.search(r"retry(?:\s|_|-)*after\D{0,12}(\d+)\s*s?", resp.text or "", re.I)
+    return int(m.group(1)) if m else default
+
+
 async def _pollinations_image(prompt, aspect, seed=None, timeout=75):
     w, h = ASPECTS.get(aspect, ASPECTS["1:1"])
-    seed = seed if seed is not None else random.randint(1, 999999)
-    url = (f"https://image.pollinations.ai/prompt/{urllib.parse.quote(prompt)}"
-           f"?width={w}&height={h}&seed={seed}&nologo=true")
+    base_seed = seed if seed is not None else random.randint(1, 999999)
+    waited = 0.0
+    last_status = None
     async with httpx.AsyncClient(follow_redirects=True, trust_env=False) as client:
-        r = await client.get(url, timeout=timeout)
-        if r.status_code == 402:  # free limit: 1 image / 45s per network
-            m = re.search(r"Retry after (\d+)s", r.text or "")
-            await asyncio.sleep(min(50, int(m.group(1)) + 2) if m else 47)
-            r = await client.get(url, timeout=timeout)
-    data = r.content or b""
-    if r.status_code != 200 or not _magic_ok(data):
-        raise RuntimeError(f"Pollinations HTTP {r.status_code}, {len(data)} bytes, not an image")
-    if len(data) > MAX_IMAGE_BYTES:
-        raise RuntimeError("Pollinations image too large")
-    return data, "Pollinations (free)"
+        for attempt in range(POLLINATIONS_RETRIES + 1):
+            # Vary the seed per attempt: a fresh seed can dodge a cached
+            # rate-limit response for the exact same URL.
+            url = (f"https://image.pollinations.ai/prompt/{urllib.parse.quote(prompt)}"
+                   f"?width={w}&height={h}&seed={base_seed + attempt}&nologo=true")
+            try:
+                r = await client.get(url, timeout=timeout)
+            except Exception:
+                if attempt >= POLLINATIONS_RETRIES or waited >= POLLINATIONS_MAX_WAIT_S:
+                    raise
+                wait = min(5 * (attempt + 1), POLLINATIONS_MAX_WAIT_S - waited)
+                await _sleep(wait); waited += wait
+                continue
+            last_status = r.status_code
+            data = r.content or b""
+            if r.status_code == 200:
+                return _validate_image(data, "Pollinations"), "Pollinations (free)"
+            # 402/429 = shared-IP free limit; 5xx = transient. Retry those.
+            if r.status_code not in (402, 429, 500, 502, 503, 504):
+                break
+            if attempt >= POLLINATIONS_RETRIES or waited >= POLLINATIONS_MAX_WAIT_S:
+                break
+            wait = _retry_after_seconds(r) + 1
+            if wait > POLLINATIONS_MAX_WAIT_S - waited:
+                break  # retrying before the limit resets only wastes a try
+            await _sleep(wait); waited += wait
+    raise RuntimeError(f"Pollinations unavailable (HTTP {last_status})")
+
+
+async def _horde_image(prompt, aspect, timeout=30,
+                       max_wait=HORDE_MAX_WAIT_S,
+                       poll_interval=HORDE_POLL_INTERVAL_S):
+    """AI Horde anonymous generation. Slow but genuinely free; last resort."""
+    w, h = HORDE_ASPECTS.get(aspect, HORDE_ASPECTS["1:1"])
+    headers = {"apikey": "0000000000",
+               "Client-Agent": "Avin:0.7.8:avin",
+               "Content-Type": "application/json"}
+    payload = {"prompt": prompt,
+               "params": {"width": w, "height": h, "steps": 20, "n": 1},
+               "nsfw": False, "censor_nsfw": True,
+               "trusted_workers": False, "slow_workers": True}
+    deadline = time.monotonic() + max_wait
+    async with httpx.AsyncClient(follow_redirects=True, trust_env=False) as client:
+        r = await client.post("https://aihorde.net/api/v2/generate/async",
+                              headers=headers, json=payload, timeout=timeout)
+        if r.status_code not in (200, 202):
+            raise RuntimeError(f"AI Horde submit failed (HTTP {r.status_code})")
+        job_id = (r.json() or {}).get("id")
+        if not job_id:
+            raise RuntimeError("AI Horde returned no job id")
+        while True:
+            chk = await client.get(
+                f"https://aihorde.net/api/v2/generate/check/{job_id}",
+                headers=headers, timeout=timeout)
+            info = chk.json() if chk.status_code == 200 else {}
+            if info.get("faulted"):
+                raise RuntimeError("AI Horde job faulted")
+            if info.get("done"):
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError("AI Horde timed out in queue")
+            await _sleep(min(poll_interval, remaining))
+        st = await client.get(
+            f"https://aihorde.net/api/v2/generate/status/{job_id}",
+            headers=headers, timeout=timeout)
+        if st.status_code != 200:
+            raise RuntimeError(f"AI Horde status failed (HTTP {st.status_code})")
+        gens = (st.json() or {}).get("generations") or []
+        if not gens or not gens[0].get("img"):
+            raise RuntimeError("AI Horde returned no image")
+        img = gens[0]["img"]
+        if isinstance(img, str) and img.startswith(("http://", "https://")):
+            got = await client.get(img, timeout=60)
+            if got.status_code != 200:
+                raise RuntimeError(f"AI Horde image fetch failed (HTTP {got.status_code})")
+            data = got.content or b""
+        else:
+            raw = str(img).split(",", 1)[-1] if str(img).startswith("data:") else str(img)
+            try:
+                data = base64.b64decode(raw, validate=False)
+            except Exception:
+                raise RuntimeError("AI Horde returned unreadable image data")
+    return _validate_image(data, "AI Horde"), "AI Horde (free)"
 
 
 async def generate_image(api_key, prompt, aspect="1:1", edit_images=None):
     """Returns {dataUrl, prompt, aspect, provider}. Raises on total failure.
-    Edit requests only work via Gemini; fallback cannot edit, said honestly."""
+    Chain: Gemini -> Pollinations -> AI Horde. Edit requests only work via
+    Gemini; fallbacks cannot edit, said honestly. User-facing errors stay
+    friendly Roman Urdu - raw provider/HTTP detail stays in server logs."""
     aspect = aspect if aspect in ASPECTS else "1:1"
     try:
         data, provider = await _gemini_image(api_key, prompt, aspect, edit_images)
-    except Exception as gem_err:
+    except Exception:
         if edit_images:
             raise RuntimeError(
-                "Image edit abhi nahi ho saka — edit ke liye Gemini image "
-                f"model chahiye jo is key par available nahi ({str(gem_err)[:160]}). "
-                "Nayi image banana phir bhi chalega, bas 'image banao: ...' likho.")
-        data, provider = await _pollinations_image(prompt, aspect)
+                "image edit abhi nahi ho saka — edit ke liye jo model chahiye "
+                "wo is waqt available nahi. Nayi image banana phir bhi chalega, "
+                "bas 'image banao: ...' likh do.")
+        try:
+            data, provider = await _pollinations_image(prompt, aspect)
+        except Exception:
+            try:
+                data, provider = await _horde_image(prompt, aspect)
+            except Exception:
+                raise RuntimeError(
+                    "teeno free image services is waqt busy hain, is liye image "
+                    "nahi ban saki. Thodi dair baad phir try karo — wahi prompt "
+                    "dobara bhej dena, ban jayegi.")
     return {"dataUrl": _downscale_data_url(data), "prompt": prompt,
             "aspect": aspect, "provider": provider}
