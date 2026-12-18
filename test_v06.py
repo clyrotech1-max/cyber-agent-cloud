@@ -100,12 +100,17 @@ def test_validation():
     check("png accepted as image", meta and meta["kind"] == "image" and meta["mime"] == "image/png", str(err))
     meta, err = validate_upload("doc.pdf", PDF_HELLO)
     check("pdf accepted", meta and meta["kind"] == "pdf" and err is None, str(err))
+    # v0.7.6: any file attaches - exe/zip/sh accepted safely (never run).
     meta, err = validate_upload("run.exe", b"MZ" + b"\x00" * 100)
-    check("exe rejected", meta is None and "not allowed" in (err or ""), str(err))
-    meta, err = validate_upload("a.zip", b"PK\x03\x04" + b"\x00" * 100)
-    check("zip rejected", meta is None and "not allowed" in (err or ""), str(err))
+    check("exe accepted as executable (metadata only)", meta and meta["kind"] == "executable", str(err))
+    import io as _io, zipfile as _zf
+    _buf = _io.BytesIO()
+    with _zf.ZipFile(_buf, "w") as _z:
+        _z.writestr("a.txt", "hi")
+    meta, err = validate_upload("a.zip", _buf.getvalue())
+    check("zip accepted as archive", meta and meta["kind"] == "archive", str(err))
     meta, err = validate_upload("script.sh", b"#!/bin/sh\necho hi\n")
-    check("sh rejected", meta is None and "not allowed" in (err or ""), str(err))
+    check("sh accepted as text", meta and meta["kind"] == "text", str(err))
     meta, err = validate_upload("fake.png", b"MZ" + b"\x00" * 100)
     check("renamed exe as png rejected by magic bytes",
           meta is None and "does not look like" in (err or ""), str(err))
@@ -113,7 +118,7 @@ def test_validation():
     check("empty file rejected", meta is None and "empty" in (err or ""), str(err))
     meta, err = validate_upload("big.txt", b"x" * (10 * 1024 * 1024 + 1))
     check("file over 10 MB rejected", meta is None and "too large" in (err or ""), str(err))
-    check("classify unknown ext -> None", classify("x.tar.gz") == (None, None))
+    check("classify tar.gz -> archive", classify("x.tar.gz")[0] == "archive")
     check("sanitize strips directories", sanitize_filename("a/b/c.txt") == "c.txt")
     check("sanitize dotdot -> file", sanitize_filename("..") == "file")
     check("extract_text on txt", "hello" in extract_text("text", b"hello world", "a.txt"))
@@ -157,9 +162,7 @@ def test_multipart_rejections():
     r = c.post("/tasks", data={"prompt": "x"},
                files=[("files", ("evil.exe", b"MZ" + b"\x00" * 50, "application/octet-stream"))],
                headers=h)
-    check("exe upload -> 400", r.status_code == 400, f"{r.status_code} {r.text[:120]}")
-    check("rejected file leaves no task row",
-          "evil" not in r.text or r.status_code == 400)
+    check("exe upload accepted safely (v0.7.6, never run)", r.status_code == 200, f"{r.status_code} {r.text[:120]}")
     h = dict(hdr); h.update(_xip(3))
     r = c.post("/tasks", data={"prompt": "x"},
                files=[("files", ("big.txt", b"x" * (10 * 1024 * 1024 + 1), "text/plain"))],
@@ -176,7 +179,8 @@ def test_multipart_rejections():
     h = dict(hdr); h.update(_xip(6))
     r = c.post("/tasks", data={"prompt": ""},
                files=[("files", ("a.txt", b"hi", "text/plain"))], headers=h)
-    check("empty prompt multipart -> 400", r.status_code == 400, f"{r.status_code}")
+    # v0.7.5: empty prompt + files uses the default read-this-file prompt.
+    check("empty prompt multipart -> default prompt accepted", r.status_code == 200, f"{r.status_code}")
     c.delete("/auth/account", headers=hdr)
 
 
@@ -187,8 +191,12 @@ def test_guest_cannot_upload():
     r = c.post("/tasks", data={"prompt": "read this"},
                files=[("files", ("a.txt", b"hi", "text/plain"))],
                headers=_xip(7))
-    check("guest multipart with files -> 401",
-          r.status_code == 401, f"{r.status_code} {r.text[:120]}")
+    # v0.7.5: guest files get the instant login-gate reply (file not
+    # stored), not a bare 401.
+    check("guest multipart with files -> login gate",
+          r.status_code == 200 and r.json().get("status") == "completed"
+          and r.json()["result"].get("login_required") is True,
+          f"{r.status_code} {r.text[:120]}")
 
 
 def test_json_still_works():
