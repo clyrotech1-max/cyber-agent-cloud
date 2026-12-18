@@ -382,6 +382,35 @@ class AgentRuntime:
                     "instant": True, "login_required": login_required,
                     "files": self.ws.list_files(),
                     "attachments": self.attachments}
+        from ..imagegen import detect_image_prompt, generate_image
+        from ..fastchat import user_message_part as _ump
+        is_image, img_prompt, aspect = detect_image_prompt(_ump(self.prompt))
+        if is_image and self.authed:
+            edit = self._image_parts[:1] if self._image_parts else None
+            try:
+                img = await generate_image(self.s.gemini_api_key, img_prompt,
+                                           aspect, edit_images=edit)
+            except Exception as e:
+                msg = f"Image nahi ban saki: {e}"
+                self.steps.append({"step": 1, "plan": "image generation",
+                                   "tool": "image", "args": {"prompt": img_prompt},
+                                   "observation": msg[:300], "model": "image"})
+                return {"status": "completed", "result": msg,
+                        "steps": self.steps, "memory_updates": [],
+                        "files": self.ws.list_files(),
+                        "attachments": self.attachments}
+            self.steps.append({"step": 1, "plan": "image generation",
+                               "tool": "image",
+                               "args": {"prompt": img_prompt, "aspect": aspect},
+                               "observation": f"image generated via {img['provider']}",
+                               "model": img["provider"]})
+            if on_step:
+                on_step(self.steps[-1])
+            return {"status": "completed",
+                    "result": f"Ye rahi tumhari image — \"{img_prompt}\" ({aspect}, {img['provider']}). Download ya variation ke liye neeche buttons hain.",
+                    "image": img, "steps": self.steps, "memory_updates": [],
+                    "files": self.ws.list_files(),
+                    "attachments": self.attachments}
         if not needs_tools(self.prompt, self.target, bool(self.attachments)):
             return await self._fast_chat(on_step=on_step, on_partial=on_partial)
         history = []
