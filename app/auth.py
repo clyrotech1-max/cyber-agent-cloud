@@ -32,6 +32,11 @@ def _db():
     c.execute("CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id TEXT, created INTEGER, expires INTEGER)")
     c.execute("CREATE TABLE IF NOT EXISTS user_data (user_id TEXT, key TEXT, value TEXT, PRIMARY KEY (user_id, key))")
     c.execute("CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY, user_id TEXT, fact TEXT, created_at TEXT, updated_at TEXT)")
+    # v0.7.1: memory category (profile/preference/project/instruction/fact).
+    # Existing rows default to 'fact'; migration is additive and safe.
+    cols = [r[1] for r in c.execute("PRAGMA table_info(memories)").fetchall()]
+    if "category" not in cols:
+        c.execute("ALTER TABLE memories ADD COLUMN category TEXT DEFAULT 'fact'")
     return c
 
 
@@ -282,34 +287,185 @@ def save_user_settings(user_id, data):
 # --- per-user memories (v0.4): durable facts the agent learns about the
 # user. Keyed by user id, so one user's memories can never leak to another.
 # Guests have no memory: agent tool use is login-gated in the runtime.
+MEMORY_CATEGORIES = {"profile", "preference", "project", "instruction", "fact"}
+
+# A memory must be a standalone fact, never the user's command itself.
+# "yad rkh isko" / "remember this" saved literally was the v0.7 bug: the
+# referent (isko/this) was never resolved. Reject command-shaped facts.
+_COMMAND_PATTERNS = [
+    r"^(please\s+)?(ya?ad|yad)\s*(rkh|rakh|rakho|rakhna|kar|kro|karo|karna)?\s*(lo|lena|lein)?\s*(isko|is\s*ko|ise|isay|ye|yeh|this|that|it)?[.!]*$",
+    r"^(isko|is\s*ko|ise|isay|ye|yeh|this|that|it)\s+(ya?ad|yad)\s*(rkh|rakh|rakho|rakhna|kar|kro|karo)[.!]*$",
+    r"^(please\s+)?(remember|note|save|store)\s+(this|that|it|isko|ye|yeh)[.!]*$",
+    r"^(please\s+)?(remember|note\s*kar|save\s*kar)\s*(lo|lena)?[.!]*$",
+    r"^(don'?t|do\s+not|mat)\s+(forget|bhoolna|bhool)\s*(this|that|it|isko|ye|yeh)?[.!]*$",
+    r"^(note\s*kar\s*lo|likh\s*lo)\s*(isko|ye|yeh|this)?[.!]*$",
+]
+_SECRET_RE = re.compile(
+    r"(password|passwd|api[_\s-]?key|secret\s*key|access\s*token|auth\s*token|"
+    r"private\s*key|otp|one[-\s]?time\s*(code|password)|pin\s*code|cvv|card\s*number)"
+    r"\s*(is|hai|ha|:|=)\s*\S+", re.I)
+
+
+def is_command_fact(fact):
+    """True when the 'fact' is just a remember-command with an unresolved
+    referent, e.g. 'yad rkh isko', 'remember this', 'isko yaad rakho'."""
+    f = re.sub(r"\s+", " ", (fact or "").strip().lower())
+    if not f:
+        return True
+    return any(re.match(p, f) for p in _COMMAND_PATTERNS)
+
+
+def _norm_fact(fact):
+    return re.sub(r"[^a-z0-9\u0600-\u06ff ]+", " ", (fact or "").lower()).split()
+
+
+def _fact_similarity(a, b):
+    """Token Jaccard similarity; 1.0 = same words. Used for dedupe/forget
+    matching so near-duplicates update instead of piling up."""
+    ta, tb = set(_norm_fact(a)), set(_norm_fact(b))
+    if not ta or not tb:
+        return 0.0
+    return len(ta & tb) / len(ta | tb)
+
+
+def _clean_category(category):
+    c = str(category or "fact").strip().lower()
+    return c if c in MEMORY_CATEGORIES else "fact"
+
+
+def _validate_fact(fact):
+    fact = re.sub(r"\s+", " ", (fact or "").strip())
+    if not fact:
+        raise ValueError("Fact khali nahi ho sakta.")
+    if is_command_fact(fact):
+        raise ValueError("Ye sirf ek command hai, fact nahi — asal baat likhein jo yaad rakhni hai.")
+    if _SECRET_RE.search(fact):
+        raise ValueError("Passwords, API keys aur OTP cloud memory mein save nahi hote.")
+    return fact[:500]
+
+
 def list_memories(user_id, limit=20):
     c = _db()
     try:
         rows = c.execute(
-            "SELECT id, fact, created_at, updated_at FROM memories "
+            "SELECT id, fact, created_at, updated_at, category FROM memories "
             "WHERE user_id=? ORDER BY created_at DESC, rowid DESC LIMIT ?",
             (user_id, limit),
         ).fetchall()
-        return [{"id": r[0], "fact": r[1], "created_at": r[2], "updated_at": r[3]} for r in rows]
+        return [{"id": r[0], "fact": r[1], "created_at": r[2], "updated_at": r[3],
+                 "category": _clean_category(r[4])} for r in rows]
     finally:
         c.close()
 
 
-def add_memory(user_id, fact):
-    fact = (fact or "").strip()
-    if not fact:
-        raise ValueError("Fact khali nahi ho sakta.")
-    if len(fact) > 500:
-        fact = fact[:500]
+def _find_similar(c, user_id, fact, threshold=0.8):
+    rows = c.execute("SELECT id, fact FROM memories WHERE user_id=?", (user_id,)).fetchall()
+    best, best_sim = None, 0.0
+    for mid, existing in rows:
+        sim = _fact_similarity(fact, existing)
+        # Containment (one fact fully inside the other) also counts.
+        na, nb = " ".join(_norm_fact(fact)), " ".join(_norm_fact(existing))
+        if na and nb and (na in nb or nb in na):
+            sim = max(sim, 0.85)
+        if sim > best_sim:
+            best, best_sim = (mid, existing), sim
+    return best if best_sim >= threshold else None
+
+
+def add_memory(user_id, fact, category="fact"):
+    fact = _validate_fact(fact)
+    category = _clean_category(category)
     c = _db()
     try:
+        dup = _find_similar(c, user_id, fact)
+        if dup:
+            # Near-duplicate: update in place, never a second copy.
+            c.execute("UPDATE memories SET fact=?, category=?, updated_at=datetime('now') WHERE id=? AND user_id=?",
+                      (fact, category, dup[0], user_id))
+            c.commit()
+            return {"id": dup[0], "fact": fact, "category": category, "deduped": True}
         mid = secrets.token_hex(8)
-        c.execute("INSERT INTO memories VALUES (?,?,?,datetime('now'),datetime('now'))",
-                  (mid, user_id, fact))
+        c.execute("INSERT INTO memories (id, user_id, fact, created_at, updated_at, category) "
+                  "VALUES (?,?,?,datetime('now'),datetime('now'),?)",
+                  (mid, user_id, fact, category))
         c.commit()
-        return {"id": mid, "fact": fact}
+        return {"id": mid, "fact": fact, "category": category}
     finally:
         c.close()
+
+
+def update_memory(user_id, mem_id, fact, category=None):
+    fact = _validate_fact(fact)
+    c = _db()
+    try:
+        row = c.execute("SELECT category FROM memories WHERE id=? AND user_id=?",
+                        (mem_id, user_id)).fetchone()
+        if not row:
+            return None
+        cat = _clean_category(category) if category else _clean_category(row[0])
+        c.execute("UPDATE memories SET fact=?, category=?, updated_at=datetime('now') WHERE id=? AND user_id=?",
+                  (fact, cat, mem_id, user_id))
+        c.commit()
+        return {"id": mem_id, "fact": fact, "category": cat}
+    finally:
+        c.close()
+
+
+def forget_memory(user_id, fact):
+    """Delete the memory best matching `fact` (the thing to forget, as the
+    model resolved it from context). Returns the deleted fact or None."""
+    fact = (fact or "").strip()
+    if not fact or is_command_fact(fact):
+        return None
+    c = _db()
+    try:
+        match = _find_similar(c, user_id, fact, threshold=0.45)
+        if not match:
+            return None
+        c.execute("DELETE FROM memories WHERE id=? AND user_id=?", (match[0], user_id))
+        c.commit()
+        return match[1]
+    finally:
+        c.close()
+
+
+def apply_memory_ops(user_id, ops):
+    """Apply structured memory ops from the fast chat path. Every op is
+    validated (command-guard, secret-guard, dedupe) — a bad op is reported
+    in the result, never silently stored. Returns a list of result dicts."""
+    results = []
+    for op in (ops or [])[:5]:
+        if not isinstance(op, dict):
+            continue
+        action = str(op.get("action") or "").strip().lower()
+        fact = str(op.get("fact") or "").strip()
+        category = _clean_category(op.get("category"))
+        try:
+            if action == "save":
+                m = add_memory(user_id, fact, category)
+                results.append({"action": "save", "ok": True, "fact": m["fact"],
+                                "category": m["category"], "deduped": bool(m.get("deduped"))})
+            elif action == "update":
+                # Update = replace the closest existing memory, else save.
+                c = _db()
+                try:
+                    match = _find_similar(c, user_id, fact, threshold=0.45)
+                finally:
+                    c.close()
+                if match:
+                    m = update_memory(user_id, match[0], fact, category)
+                    results.append({"action": "update", "ok": True, "fact": m["fact"], "category": m["category"]})
+                else:
+                    m = add_memory(user_id, fact, category)
+                    results.append({"action": "update", "ok": True, "fact": m["fact"], "category": m["category"]})
+            elif action == "forget":
+                gone = forget_memory(user_id, fact)
+                results.append({"action": "forget", "ok": bool(gone), "fact": gone or fact})
+            else:
+                results.append({"action": action or "?", "ok": False, "error": "unknown action"})
+        except ValueError as e:
+            results.append({"action": action, "ok": False, "fact": fact, "error": str(e)})
+    return results
 
 
 def delete_memory(user_id, mem_id):

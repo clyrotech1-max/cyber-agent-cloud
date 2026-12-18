@@ -7,7 +7,7 @@ from .config import settings, get_extra_domains, add_extra_domain, remove_extra_
 from .agent.runtime import AgentRuntime
 from .scan import run_full_scan, build_report
 from . import auth as authmod
-app = FastAPI(title="Avin Cloud", version="0.7")
+app = FastAPI(title="Avin Cloud", version="0.7.1")
 # --- security headers (P0): added to EVERY response by middleware below.
 # HSTS has no preload (Render is the only ingress; preloading a free-tier
 # custom domain is out of scope). CSP is Report-Only first: Next.js static
@@ -30,6 +30,11 @@ async def _security_headers(request: Request, call_next):
         response.headers[k] = v
     if any(request.url.path.startswith(p) for p in _API_PREFIXES):
         response.headers["Cache-Control"] = "no-store"
+    if request.url.path == "/sw.js":
+        # Service worker must never be stale-cached; JS mime comes from
+        # StaticFiles, scope header lets it control the whole origin.
+        response.headers["Cache-Control"] = "no-cache"
+        response.headers["Service-Worker-Allowed"] = "/"
     return response
 DB = os.path.join(settings.data_dir, "tasks.db")
 os.makedirs(settings.data_dir, exist_ok=True)
@@ -139,6 +144,7 @@ def user_save_settings(body: UserSettingsIn, request: Request):
 # Bearer-authed; every fact is scoped to the logged-in user's id. ---
 class MemoryIn(BaseModel):
     fact: str = ""
+    category: str = "fact"
 @app.get("/user/memories")
 def user_list_memories(request: Request):
     u = _current_user(request)
@@ -151,10 +157,22 @@ def user_add_memory(body: MemoryIn, request: Request):
     if not u:
         return JSONResponse({"error": "Not logged in."}, status_code=401)
     try:
-        m = authmod.add_memory(u["id"], body.fact)
+        m = authmod.add_memory(u["id"], body.fact, body.category)
         return {"ok": True, "memory": m}
     except ValueError as e:
         return JSONResponse({"error": str(e)}, status_code=400)
+@app.patch("/user/memories/{mid}")
+def user_update_memory(mid: str, body: MemoryIn, request: Request):
+    u = _current_user(request)
+    if not u:
+        return JSONResponse({"error": "Not logged in."}, status_code=401)
+    try:
+        m = authmod.update_memory(u["id"], mid, body.fact, body.category)
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    if not m:
+        return JSONResponse({"error": "Memory not found."}, status_code=404)
+    return {"ok": True, "memory": m}
 @app.delete("/user/memories/{mid}")
 def user_delete_memory(mid: str, request: Request):
     u = _current_user(request)
@@ -266,7 +284,7 @@ def _task_rate_check(ip):
     _task_hits[ip] = arr
     return True, None, None
 @app.get("/health")
-def health(): return {"ok": True, "service": "cybnet-ai-cloud", "version": "0.7", "gemini_configured": bool(settings.gemini_api_key), "allowed_domains": settings.allowed_domains}
+def health(): return {"ok": True, "service": "cybnet-ai-cloud", "version": "0.7.1", "gemini_configured": bool(settings.gemini_api_key), "allowed_domains": settings.allowed_domains}
 # --- file attachments (v0.6): POST /tasks accepts EITHER a JSON body
 # (as before) OR multipart/form-data with a `prompt` field plus one or
 # more `files` fields. Guests may chat but may NOT upload files.
@@ -280,7 +298,7 @@ async def create_task(request: Request):
     if not allowed:
         return JSONResponse({"error": msg}, status_code=429, headers={"Retry-After": str(retry_after)})
     u = _current_user(request)
-    prompt, target, language = "", None, None
+    prompt, target, language, history = "", None, None, None
     uploads = []  # list of (filename, bytes)
     ct = request.headers.get("content-type", "")
     if ct.startswith("multipart/form-data") or ct.startswith("application/x-www-form-urlencoded"):
@@ -293,6 +311,7 @@ async def create_task(request: Request):
         prompt = (form.get("prompt") or "").strip()
         target = form.get("target") or None
         language = form.get("language") or None
+        history = form.get("history")  # JSON string; sanitized in runtime
         for f in form.getlist("files"):
             uploads.append((getattr(f, "filename", "") or "file", await f.read()))
     else:
@@ -305,6 +324,7 @@ async def create_task(request: Request):
         prompt = (body.get("prompt") or "").strip()
         target = body.get("target")
         language = body.get("language")
+        history = body.get("history")
     if not prompt:
         return JSONResponse({"error": "Prompt likho — a prompt is required."}, status_code=400)
     # Validate ALL uploads before creating the task (a rejected file must
@@ -324,7 +344,7 @@ async def create_task(request: Request):
     # Login is optional to open/use the web, but agent WORK needs a login:
     # the runtime answers greetings + general questions when logged out, and
     # asks the user to log in first for any work needing tools.
-    rt = AgentRuntime(settings, tid, prompt, target, authed=bool(u), user_id=u["id"] if u else None, language=language)
+    rt = AgentRuntime(settings, tid, prompt, target, authed=bool(u), user_id=u["id"] if u else None, language=language, history=history)
     runtimes[tid] = rt
     saved = []
     used_names = set()
