@@ -97,6 +97,9 @@ def needs_tools(prompt, target=None, has_attachments=False):
     if not text:
         return False
     low = text.lower()
+    from .imagegen import detect_image_prompt
+    if detect_image_prompt(text)[0]:
+        return True
     if _DOMAIN_RE.search(low):
         return True
     return any(re.search(p, low) for p in _TOOL_PATTERNS)

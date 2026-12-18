@@ -8,7 +8,7 @@ from .agent.runtime import AgentRuntime
 from .scan import run_full_scan, build_report
 from . import auth as authmod
 from .fastchat import needs_tools, instant_reply, login_gate_reply
-app = FastAPI(title="Avin Cloud", version="0.7.6")
+app = FastAPI(title="Avin Cloud", version="0.7.7")
 # --- security headers (P0): added to EVERY response by middleware below.
 # HSTS has no preload (Render is the only ingress; preloading a free-tier
 # custom domain is out of scope). CSP is Report-Only first: Next.js static
@@ -287,7 +287,7 @@ def _task_rate_check(ip):
 @app.get("/health")
 def health():
     from .db import backend_name
-    return {"ok": True, "service": "cybnet-ai-cloud", "version": "0.7.6", "gemini_configured": bool(settings.gemini_api_key), "allowed_domains": settings.allowed_domains, "db": backend_name()}
+    return {"ok": True, "service": "cybnet-ai-cloud", "version": "0.7.7", "gemini_configured": bool(settings.gemini_api_key), "allowed_domains": settings.allowed_domains, "db": backend_name()}
 # --- file attachments (v0.6): POST /tasks accepts EITHER a JSON body
 # (as before) OR multipart/form-data with a `prompt` field plus one or
 # more `files` fields. Guests may chat but may NOT upload files.
@@ -389,7 +389,7 @@ async def create_task(request: Request):
                "login_required": det_login, "files": [], "attachments": []}
         c = db()
         c.execute("INSERT INTO tasks VALUES (?,?,?,?,datetime('now'))",
-                  (tid, prompt, "completed", json.dumps(out)[:20000]))
+                  (tid, prompt, "completed", json.dumps(out)[:2500000]))
         c.commit(); c.close()
         return {"task_id": tid, "status": "completed", "result": out,
                 "files": []}
@@ -430,9 +430,9 @@ async def create_task(request: Request):
                 # from an in-flight step must not overwrite the cancelled status.
                 cur = c.execute("SELECT status FROM tasks WHERE id=?", (tid,)).fetchone()
                 if cur and cur[0] == "cancelled":
-                    c.execute("UPDATE tasks SET result=? WHERE id=?", (json.dumps(out)[:20000], tid))
+                    c.execute("UPDATE tasks SET result=? WHERE id=?", (json.dumps(out)[:2500000], tid))
                 else:
-                    c.execute("UPDATE tasks SET status=?, result=? WHERE id=?", (out.get("status"), json.dumps(out)[:20000], tid))
+                    c.execute("UPDATE tasks SET status=?, result=? WHERE id=?", (out.get("status"), json.dumps(out)[:2500000], tid))
                 c.commit(); c.close()
             except Exception as e:
                 c = db(); c.execute("UPDATE tasks SET status=?, result=? WHERE id=?", ("failed", str(e), tid)); c.commit(); c.close()
