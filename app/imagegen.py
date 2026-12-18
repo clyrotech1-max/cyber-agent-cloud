@@ -1,4 +1,4 @@
-"""Image generation (v0.7.10): prompt enrichment via Gemini text, then Gemini image models first (existing server
+"""Image generation (v0.7.11): optional OpenAI GPT Image first when OPENAI_API_KEY set (later), prompt enrichment via Gemini text, then Gemini image models first (existing server
 key), then free Pollinations (retries on its shared-IP rate limit), then
 anonymous AI Horde. Honest failure - never a fake image. Free-tier Gemini
 image quota may be 0 / billing-gated and Pollinations rate-limits shared
@@ -6,6 +6,7 @@ hosting IPs; that is exactly why the chain exists. Which provider served
 is reported to the UI."""
 import base64
 import io
+import os
 import asyncio
 import random
 import re
@@ -160,6 +161,37 @@ def _validate_image(data, provider):
     return data
 
 
+def _env_key(name):
+    return (os.environ.get(name) or "").strip()
+
+
+OPENAI_SIZES = {"1:1": "1024x1024", "16:9": "1536x1024", "9:16": "1024x1536"}
+
+
+async def _openai_image(prompt, aspect, timeout=120):
+    """GPT Image provider, ready for later: only runs when OPENAI_API_KEY
+    is set in the server env; without it the chain skips silently."""
+    key = _env_key("OPENAI_API_KEY")
+    if not key:
+        raise RuntimeError("no OpenAI key (skipped)")
+    async with httpx.AsyncClient(trust_env=False) as client:
+        r = await client.post(
+            "https://api.openai.com/v1/images/generations",
+            headers={"Authorization": f"Bearer {key}",
+                     "Content-Type": "application/json"},
+            json={"model": "gpt-image-2", "prompt": prompt,
+                  "size": OPENAI_SIZES.get(aspect, "1024x1024"),
+                  "quality": "medium", "n": 1},
+            timeout=timeout)
+    if r.status_code != 200:
+        raise RuntimeError(f"OpenAI image HTTP {r.status_code}")
+    items = (r.json() or {}).get("data") or []
+    b64 = items[0].get("b64_json") if items else None
+    if not b64:
+        raise RuntimeError("OpenAI returned no image")
+    return _validate_image(base64.b64decode(b64), "OpenAI"), "OpenAI GPT Image"
+
+
 def _retry_after_seconds(resp, default=47):
     """Retry-After header (seconds or HTTP-date), else body text."""
     raw = ""
@@ -192,16 +224,21 @@ async def _pollinations_image(prompt, aspect, seed=None, timeout=75, enhance=Fal
         for attempt in range(POLLINATIONS_RETRIES + 1):
             # Vary the seed per attempt: a fresh seed can dodge a cached
             # rate-limit response for the exact same URL.
-            params = urllib.parse.urlencode({
+            poll_key = _env_key("POLLINATIONS_API_KEY")
+            q = {
                 "model": "flux", "width": w, "height": h,
                 "seed": base_seed + attempt, "nologo": "true",
                 "private": "true", "safe": "true",
                 "enhance": "true" if enhance else "false",
-                "negative_prompt": NEGATIVE_PROMPT})
+                "negative_prompt": NEGATIVE_PROMPT}
+            if poll_key:
+                q["token"] = poll_key
+            params = urllib.parse.urlencode(q)
             url = (f"https://image.pollinations.ai/prompt/"
                    f"{urllib.parse.quote(prompt)}?{params}")
             try:
-                r = await client.get(url, timeout=timeout)
+                headers = {"Authorization": f"Bearer {poll_key}"} if poll_key else {}
+                r = await client.get(url, headers=headers, timeout=timeout)
             except Exception:
                 if attempt >= POLLINATIONS_RETRIES or waited >= POLLINATIONS_MAX_WAIT_S:
                     raise
@@ -230,7 +267,7 @@ async def _horde_image(prompt, aspect, timeout=30,
     """AI Horde anonymous generation. Slow but genuinely free; last resort."""
     w, h = HORDE_ASPECTS.get(aspect, HORDE_ASPECTS["1:1"])
     headers = {"apikey": "0000000000",
-               "Client-Agent": "Avin:0.7.10:avin",
+               "Client-Agent": "Avin:0.7.11:avin",
                "Content-Type": "application/json"}
     payload = {"prompt": prompt + " ### " + NEGATIVE_PROMPT,
                "params": {"width": w, "height": h, "steps": 25, "n": 1, "cfg_scale": 7},
@@ -288,6 +325,15 @@ async def generate_image(api_key, prompt, aspect="1:1", edit_images=None):
     friendly Roman Urdu - raw provider/HTTP detail stays in server logs."""
     aspect = aspect if aspect in ASPECTS else "1:1"
     rich, enriched = (prompt, True) if edit_images else await _enrich_prompt(api_key, prompt, aspect)
+    data = provider = None
+    if not edit_images and _env_key("OPENAI_API_KEY"):
+        try:
+            data, provider = await _openai_image(rich, aspect)
+        except Exception:
+            data = provider = None
+    if data is not None:
+        return {"dataUrl": _downscale_data_url(data), "prompt": prompt,
+                "aspect": aspect, "provider": provider}
     try:
         data, provider = await _gemini_image(api_key, rich, aspect, edit_images)
     except Exception:
