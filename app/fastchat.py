@@ -62,7 +62,7 @@ _TOOL_PATTERNS = [
     # Security / scan work
     r"\b(scan|recon|pentest|vulnerabilit\w*|security\s+(check|audit|test|scan)|headers?\s+check|ssl\s+check|port\s+scan|exposed\s+files?)\b",
     r"\b(scan|check|test|audit)\b.{0,40}\b(site|website|domain|server|headers?|ssl)\b",
-    r"\b(site|website|domain)\b.{0,30}\b(scan|check|test|audit|secure|security)\b",
+    r"\b(site|website|domain)\b.{0,30}\b(scan|check|test|audit)\b",
     # Live web: fetch / search / current info
     r"\b(fetch|open|visit|browse|read)\b.{0,30}\b(site|website|page|url|link|web)\b",
     r"\b(web\s*search|search|google|look\s*up|find|dhundo|dhoondo|pata\s*karo)\b",
@@ -75,7 +75,14 @@ _TOOL_PATTERNS = [
     r"\b[\w-]+\.(py|js|ts|jsx|tsx|html|css|json|md|txt|csv|pdf|sh)\b",
     r"\b(list\s+files|read\s+file|workspace|uploads?/)\b",
     # Explicit task verbs with a target-ish object
-    r"\b(download|screenshot|analyse|analyze)\b.{0,30}\b(site|website|page|url|link|file|image)\b",
+    r"\b(download|screenshot|analyse|analyze)\b.{0,30}\b(site|website|page|url|link|file|image|security)\b",
+    r"\b(analyse|analyze|analysis|audit)\b.{0,40}\b(security|website|site|domain)\b",
+    r"\bsecurity\b.{0,30}\b(analysis|analyse|analyze|audit|check|test|scan)\b",
+    r"\b(website|site|domain)\b.{0,30}\b(security|secure)\b.{0,20}\b(check|karo|kro|analyse|analyze|audit|test)\b",
+    # Urdu-script tool intent (scan/security/news/weather/code)
+    r"(اسکین|سیکیورٹی|ویب\s*سائٹ).{0,30}(چیک|کرو|کریں|بتاؤ|بتائیں)",
+    r"(چیک|اسکین).{0,30}(ویب\s*سائٹ|سائٹ|سیکیورٹی)",
+    r"(آج|ابھی).{0,20}(خبر|خبریں|موسم|قیمت)",
 ]
 
 
@@ -258,6 +265,7 @@ _ROMAN_MARKERS = {
     "acha", "theek", "shukriya", "salam", "alaikum", "batao", "sakte",
     "sakty", "skty", "kar", "kro", "karo", "kr", "nahi", "bhi", "aur",
     "haal", "naam", "walaikum", "assalam", "khuda", "hafiz", "allah",
+    "ko", "parho", "parh", "bata", "karo", "chahiye", "chahta", "meri",
 }
 
 
@@ -439,3 +447,94 @@ def instant_reply(prompt, memories=None, profile_name=None, seed=None):
     key = f"{intent}|{norm}|{seed if seed is not None else int(time.time() // 3600)}"
     idx = int(hashlib.md5(key.encode()).hexdigest(), 16) % len(options)
     return options[idx]
+
+
+# --- v0.7.5: guest login-gate, deterministic + language-matched ------------
+# Bug: a guest (or stale-session user the backend saw as guest) asking
+# "i want to analyse a website security" ran a slow LLM step first and got
+# a Roman Urdu login message for an English prompt. Tool intent from a
+# guest is now answered instantly, locally, in the user's own language -
+# no LLM call, no queue.
+_SECURITY_INTENT_RE = re.compile(
+    r"\b(scan|security|pentest|vulnerabilit\w*|recon|headers?|ssl|"
+    r"analyse|analyze|analysis|audit)\b|اسکین|سیکیورٹی", re.I)
+
+_LOGIN_GATE = {
+    "security": {
+        "en": ("Sure — log in first (top-right Log in button), then share "
+               "the website URL and I'll analyse its security. I only scan "
+               "sites you own or have permission for."),
+        "roman": ("Zaroor — pehle login kar lo (upar right side Log in "
+                  "button hai), phir website ka URL bhej do, main uski "
+                  "security analyse kar dunga. Main sirf unhi sites ko scan "
+                  "karta hun jo tumhari apni hon ya jin ki tumhare paas "
+                  "permission ho."),
+        "ur-script": ("ضرور — پہلے لاگ ان کر لیں (اوپر دائیں طرف Log in بٹن "
+                      "ہے)، پھر ویب سائٹ کا URL بھیج دیں، میں اس کی سیکیورٹی "
+                      "کا جائزہ لے لوں گا۔ میں صرف انہی سائٹس کو اسکین کرتا "
+                      "ہوں جو آپ کی اپنی ہوں یا جن کی آپ کے پاس اجازت ہو۔"),
+    },
+    "security_target": {
+        "en": ("Sure — log in first (top-right Log in button), then send "
+               "that again and I'll analyse {target}'s security. I only "
+               "scan sites you own or have permission for, so make sure "
+               "it's in your allowed domains (Settings → Allowed Domains)."),
+        "roman": ("Zaroor — pehle login kar lo (upar right side Log in "
+                  "button hai), phir ye dobara bhej do, main {target} ki "
+                  "security analyse kar dunga. Main sirf unhi sites ko scan "
+                  "karta hun jo tumhari apni hon ya jin ki permission ho — "
+                  "domain Settings → Allowed Domains mein add hona chahiye."),
+        "ur-script": ("ضرور — پہلے لاگ ان کر لیں (اوپر دائیں طرف Log in بٹن "
+                      "ہے)، پھر یہ دوبارہ بھیج دیں، میں {target} کی سیکیورٹی "
+                      "کا جائزہ لے لوں گا۔ میں صرف انہی سائٹس کو اسکین کرتا "
+                      "ہوں جو آپ کی اپنی ہوں یا جن کی اجازت ہو۔"),
+    },
+    "generic": {
+        "en": ("I can do that — log in first (top-right Log in button), "
+               "then send it again and I'll get on it. Chatting with me "
+               "works without login; tasks, files and scans need an account."),
+        "roman": ("Kar dunga — pehle login kar lo (upar right side Log in "
+                  "button hai), phir ye dobara bhej do. Baat cheet baghair "
+                  "login bhi ho sakti hai; tasks, files aur scans ke liye "
+                  "account chahiye."),
+        "ur-script": ("کر دوں گا — پہلے لاگ ان کر لیں (اوپر دائیں طرف Log in "
+                      "بٹن ہے)، پھر یہ دوبارہ بھیج دیں۔ بات چیت بغیر لاگ ان "
+                      "بھی ہو سکتی ہے؛ کاموں، فائلوں اور اسکین کے لیے اکاؤنٹ "
+                      "چاہیے۔"),
+    },
+    "attachments": {
+        "en": ("Files need an account — log in first (top-right Log in "
+               "button), then attach the file again and I'll read it."),
+        "roman": ("Files ke liye account chahiye — pehle login kar lo "
+                  "(upar right side Log in button hai), phir file dobara "
+                  "attach kar do, main parh lunga."),
+        "ur-script": ("فائلوں کے لیے اکاؤنٹ چاہیے — پہلے لاگ ان کر لیں "
+                      "(اوپر دائیں طرف Log in بٹن ہے)، پھر فائل دوبارہ منسلک "
+                      "کر دیں، میں پڑھ لوں گا۔"),
+    },
+}
+
+
+def login_gate_reply(prompt, target=None, has_attachments=False):
+    """Instant login-required reply for a guest asking for tool work.
+    Language matched to the prompt; asks for the target URL when a
+    security task has none. Returns None if this is not tool intent."""
+    text = user_message_part(prompt)
+    if not needs_tools(prompt, target, has_attachments):
+        return None
+    lang = detect_language(text)
+    if has_attachments:
+        return _LOGIN_GATE["attachments"][lang]
+    if _SECURITY_INTENT_RE.search(text) or (target and str(target).strip()):
+        host = ""
+        if target and str(target).strip():
+            host = str(target).strip().lower()
+            host = re.sub(r"^https?://", "", host).split("/")[0]
+        if not host:
+            m = _DOMAIN_RE.search(text.lower())
+            if m:
+                host = re.sub(r"^https?://", "", m.group(0)).split("/")[0]
+        if host:
+            return _LOGIN_GATE["security_target"][lang].format(target=host)
+        return _LOGIN_GATE["security"][lang]
+    return _LOGIN_GATE["generic"][lang]

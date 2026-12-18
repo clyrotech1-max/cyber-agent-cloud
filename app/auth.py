@@ -6,9 +6,8 @@
   sent as `Authorization: Bearer <token>`.
 - All user data (chats, settings) is keyed by user id, so one user's data
   can never be read by another user.
-- NOTE: Render Free uses ephemeral disk, so users/sessions/data are wiped
-  on redeploy/restart until a persistent Postgres is connected
-  (DATABASE_URL). The app keeps working without login in the meantime.
+- v0.7.5: storage goes through app.db - Postgres when DATABASE_URL is
+  set (permanent, survives Render redeploys), SQLite file otherwise.
 """
 import hashlib
 import hmac
@@ -26,18 +25,8 @@ EMAIL_RE = re.compile(r"^[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}$", re.I)
 
 
 def _db():
-    os.makedirs(settings.data_dir, exist_ok=True)
-    c = sqlite3.connect(os.path.join(settings.data_dir, "tasks.db"), timeout=10)
-    c.execute("CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, email TEXT UNIQUE, pw_hash TEXT, created TEXT)")
-    c.execute("CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id TEXT, created INTEGER, expires INTEGER)")
-    c.execute("CREATE TABLE IF NOT EXISTS user_data (user_id TEXT, key TEXT, value TEXT, PRIMARY KEY (user_id, key))")
-    c.execute("CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY, user_id TEXT, fact TEXT, created_at TEXT, updated_at TEXT)")
-    # v0.7.1: memory category (profile/preference/project/instruction/fact).
-    # Existing rows default to 'fact'; migration is additive and safe.
-    cols = [r[1] for r in c.execute("PRAGMA table_info(memories)").fetchall()]
-    if "category" not in cols:
-        c.execute("ALTER TABLE memories ADD COLUMN category TEXT DEFAULT 'fact'")
-    return c
+    from .db import connect
+    return connect()
 
 
 def _hash_password(pw):
@@ -254,6 +243,31 @@ def save_user_settings(user_id, data):
             "chatIds": [str(x)[:40] for x in sc.get("chatIds", []) if isinstance(x, (str, int))][:100],
             "projectIds": [str(x)[:40] for x in sc.get("projectIds", []) if isinstance(x, (str, int))][:100],
         }
+    # v0.7.5: Library items live in the per-user settings blob so they
+    # follow the account across devices (was per-browser localStorage).
+    # Thumbnails/small-file data ride along, capped hard so the blob
+    # stays sane; oversized payloads drop their data, keep metadata.
+    if isinstance(data.get("library"), list):
+        items, budget = [], 600000
+        for it in data["library"][:60]:
+            if not (isinstance(it, dict) and it.get("id") and it.get("name")):
+                continue
+            clean = {
+                "id": str(it["id"])[:40], "name": str(it["name"])[:120],
+                "kind": str(it.get("kind") or "")[:20],
+                "size": it.get("size") if isinstance(it.get("size"), (int, float)) else None,
+                "folder": str(it.get("folder") or "")[:40],
+                "favorite": bool(it.get("favorite")),
+                "chatId": (str(it["chatId"])[:40] if it.get("chatId") else None),
+                "ts": it.get("ts") if isinstance(it.get("ts"), (int, float)) else None,
+            }
+            for field, cap in (("thumb", 90000), ("dataUrl", 220000)):
+                v = it.get(field)
+                if isinstance(v, str) and v.startswith("data:") and len(v) <= cap and len(v) <= budget:
+                    clean[field] = v
+                    budget -= len(v)
+            items.append(clean)
+        allowed["library"] = items
     username = (allowed.get("username") or "").strip().lower()
     if username:
         if not USERNAME_RE.match(username):

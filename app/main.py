@@ -7,7 +7,8 @@ from .config import settings, get_extra_domains, add_extra_domain, remove_extra_
 from .agent.runtime import AgentRuntime
 from .scan import run_full_scan, build_report
 from . import auth as authmod
-app = FastAPI(title="Avin Cloud", version="0.7.4")
+from .fastchat import needs_tools, instant_reply, login_gate_reply
+app = FastAPI(title="Avin Cloud", version="0.7.5")
 # --- security headers (P0): added to EVERY response by middleware below.
 # HSTS has no preload (Render is the only ingress; preloading a free-tier
 # custom domain is out of scope). CSP is Report-Only first: Next.js static
@@ -36,11 +37,11 @@ async def _security_headers(request: Request, call_next):
         response.headers["Cache-Control"] = "no-cache"
         response.headers["Service-Worker-Allowed"] = "/"
     return response
-DB = os.path.join(settings.data_dir, "tasks.db")
-os.makedirs(settings.data_dir, exist_ok=True)
 def db():
-    c = sqlite3.connect(DB); c.execute("CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, prompt TEXT, status TEXT, result TEXT, created TEXT)")
-    return c
+    # v0.7.5: tasks share the unified storage layer (Postgres when
+    # DATABASE_URL is set, SQLite otherwise); schema auto-created there.
+    from .db import connect
+    return connect()
 # --- chat history is NOT stored on the server (privacy): chats live only in
 # each user's own browser (localStorage), so no user's chats can ever leak to
 # another user. There is intentionally no /chats endpoint. ---
@@ -284,7 +285,9 @@ def _task_rate_check(ip):
     _task_hits[ip] = arr
     return True, None, None
 @app.get("/health")
-def health(): return {"ok": True, "service": "cybnet-ai-cloud", "version": "0.7.4", "gemini_configured": bool(settings.gemini_api_key), "allowed_domains": settings.allowed_domains}
+def health():
+    from .db import backend_name
+    return {"ok": True, "service": "cybnet-ai-cloud", "version": "0.7.5", "gemini_configured": bool(settings.gemini_api_key), "allowed_domains": settings.allowed_domains, "db": backend_name()}
 # --- file attachments (v0.6): POST /tasks accepts EITHER a JSON body
 # (as before) OR multipart/form-data with a `prompt` field plus one or
 # more `files` fields. Guests may chat but may NOT upload files.
@@ -293,11 +296,21 @@ def health(): return {"ok": True, "service": "cybnet-ai-cloud", "version": "0.7.
 from .attachments import validate_upload, MAX_FILES
 @app.post("/tasks")
 async def create_task(request: Request):
+    # v0.7.5 stale-session guard: a token was sent but the server no
+    # longer knows it (Render redeploy wiped the ephemeral DB). The UI
+    # still shows "logged in", so silently treating this as guest made
+    # Avin say "pehle login karo" to a logged-in-looking user. Fail fast
+    # with a code the frontend turns into a re-login prompt. No token at
+    # all = real guest, allowed as before. Checked before rate limiting
+    # and body parsing, for JSON and multipart alike.
+    token = _bearer_token(request)
+    u = authmod.get_user_by_token(token) if token else None
+    if token and not u:
+        return JSONResponse(
+            {"code": "session_expired",
+             "error": "Session expire ho gaya hai — dobara login karo."},
+            status_code=401)
     ip = _client_ip(request)
-    allowed, msg, retry_after = _task_rate_check(ip)
-    if not allowed:
-        return JSONResponse({"error": msg}, status_code=429, headers={"Retry-After": str(retry_after)})
-    u = _current_user(request)
     prompt, target, language, history = "", None, None, None
     uploads = []  # list of (filename, bytes)
     ct = request.headers.get("content-type", "")
@@ -325,12 +338,12 @@ async def create_task(request: Request):
         target = body.get("target")
         language = body.get("language")
         history = body.get("history")
-    if not prompt:
+    if not prompt and not uploads:
         return JSONResponse({"error": "Prompt likho — a prompt is required."}, status_code=400)
+    if not prompt:
+        prompt = "Is attached file ko parho aur is ke bare mein batayo."
     # Validate ALL uploads before creating the task (a rejected file must
     # not leave an orphan task behind).
-    if uploads and not u:
-        return JSONResponse({"error": "Pehly login karein - files attach karne ke liye login zaroori hai."}, status_code=401)
     if len(uploads) > MAX_FILES:
         return JSONResponse({"error": f"At most {MAX_FILES} files per task (got {len(uploads)})."}, status_code=400)
     metas = []
@@ -339,6 +352,50 @@ async def create_task(request: Request):
         if err:
             return JSONResponse({"error": err}, status_code=400)
         metas.append((meta, data))
+    # v0.7.5 deterministic bypass: instant replies (greetings etc.) and
+    # the guest login-gate need no LLM, so they must not wait behind the
+    # rate limiter or the 3-task semaphore queue (live: instant replies
+    # took ~5s end-to-end queued behind LLM tasks). The task is created
+    # already completed and the result rides in the POST response, so
+    # the frontend renders it with zero polling. Guest uploads are NOT
+    # stored - the login-gate reply asks them to re-attach after login.
+    det_reply, det_login = None, False
+    if needs_tools(prompt, target, bool(uploads)):
+        if not u:
+            det_reply = login_gate_reply(prompt, target, bool(uploads))
+            det_login = det_reply is not None
+    else:
+        memories, profile_name = [], None
+        if u:
+            try:
+                memories = authmod.list_memories(u["id"], limit=20)
+                profile_name = (authmod.get_user_settings(u["id"])
+                                .get("displayName") or None)
+            except Exception:
+                pass
+        det_reply = instant_reply(prompt, memories=memories,
+                                  profile_name=profile_name)
+    if det_reply is not None:
+        tid = uuid.uuid4().hex[:12]
+        out = {"status": "completed", "result": det_reply,
+               "steps": [{"step": 1,
+                          "plan": "login gate" if det_login else "instant reply",
+                          "tool": "instant", "args": {},
+                          "observation": ("login required (no LLM call)"
+                                          if det_login else
+                                          "instant reply (no LLM call)"),
+                          "model": "instant"}],
+               "memory_updates": [], "instant": True,
+               "login_required": det_login, "files": [], "attachments": []}
+        c = db()
+        c.execute("INSERT INTO tasks VALUES (?,?,?,?,datetime('now'))",
+                  (tid, prompt, "completed", json.dumps(out)[:20000]))
+        c.commit(); c.close()
+        return {"task_id": tid, "status": "completed", "result": out,
+                "files": []}
+    allowed, msg, retry_after = _task_rate_check(ip)
+    if not allowed:
+        return JSONResponse({"error": msg}, status_code=429, headers={"Retry-After": str(retry_after)})
     tid = uuid.uuid4().hex[:12]
     c = db(); c.execute("INSERT INTO tasks VALUES (?,?,?,?,datetime('now'))", (tid, prompt, "running", "")); c.commit(); c.close()
     # Login is optional to open/use the web, but agent WORK needs a login:
@@ -412,6 +469,18 @@ async def ws_task(ws: WebSocket, tid: str):
                 await ws.send_json({"task_id": tid, "steps": rt.steps})
             await asyncio.sleep(1)
     except WebSocketDisconnect: pass
+
+# --- full-page auth routes (v0.7.5): /login and /signup serve the app
+# shell; the frontend renders the branded auth page for those paths, so
+# direct links and the back button work. ---
+from fastapi.responses import FileResponse
+@app.get("/login")
+@app.get("/signup")
+def auth_pages():
+    index = os.path.join(os.path.dirname(__file__), "..", "static", "index.html")
+    if os.path.isfile(index):
+        return FileResponse(index)
+    return JSONResponse({"error": "frontend not built"}, status_code=404)
 
 # --- serve the frontend (static export built from cyber-agent-web) on this same service ---
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "..", "static")

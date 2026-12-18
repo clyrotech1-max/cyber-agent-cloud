@@ -1,4 +1,4 @@
-import os, re, sqlite3
+import os, re
 class Settings:
     gemini_api_key = os.environ.get("GEMINI_API_KEY", "")
     gemini_model = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
@@ -10,22 +10,20 @@ class Settings:
     max_workspace_mb = int(os.environ.get("AGENT_MAX_WORKSPACE_MB", "100"))
     # Server defaults are the durable seed: we.hammadgfx.online is hammad's own
     # portfolio site, added via the sidebar after every deploy until now. The
-    # backend DB is ephemeral (wiped on every Render restart/redeploy), so the
-    # seed keeps it allowlisted from startup. Env ALLOWED_DOMAINS overrides.
+    # seed keeps it allowlisted from startup even before/without a DB.
+    # Env ALLOWED_DOMAINS overrides.
     allowed_domains = [d.strip() for d in os.environ.get("ALLOWED_DOMAINS", "example.com,example.org,hammadtools.com,we.hammadgfx.online").split(",") if d.strip()]
 settings = Settings()
 
-# --- sidebar-added allowlist domains (saved in the same SQLite DB as chats) ---
+# --- sidebar-added allowlist domains (v0.7.5: same DB layer as chats -
+# Postgres when DATABASE_URL is set, so added domains are permanent;
+# seeded defaults above are always present regardless) ---
 # The guardrail stays ON: the agent only scans allowlisted targets. Domains the
 # user adds from the dashboard sidebar are stored here so the cloud agent and
 # the /scan endpoint accept them without touching Render env vars.
-# NOTE: same limit as chats - the DB is on ephemeral disk, so sidebar-added
-# domains survive sleep but are lost on redeploy/restart.
 def _extra_db():
-    os.makedirs(settings.data_dir, exist_ok=True)
-    c = sqlite3.connect(os.path.join(settings.data_dir, "tasks.db"))
-    c.execute("CREATE TABLE IF NOT EXISTS allowed_extra (domain TEXT PRIMARY KEY)")
-    return c
+    from .db import connect
+    return connect()
 def _clean_domain(d):
     return (d or "").strip().lower().replace("https://", "").replace("http://", "").split("/")[0]
 def get_extra_domains():
