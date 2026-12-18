@@ -202,7 +202,7 @@ def test_memory_patch_endpoint():
     r = c.post("/user/memories", json={"fact": "yad rkh isko"}, headers=h)
     check("POST command fact rejected", r.status_code == 400, r.text[:120])
     r = c.get("/health")
-    check("health 0.7.2", r.json().get("version") == "0.7.2", r.text[:80])
+    check("health 0.7.3", r.json().get("version") == "0.7.3", r.text[:80])
     c.delete("/auth/account", headers=h)
 
 

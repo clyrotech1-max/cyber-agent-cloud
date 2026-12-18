@@ -199,7 +199,7 @@ def test_get_task_partial():
     from fastapi.testclient import TestClient
     c = TestClient(mainmod.app)
     r = c.get("/health")
-    check("health 0.7.2", r.json().get("version") == "0.7.2", r.text[:80])
+    check("health 0.7.3", r.json().get("version") == "0.7.3", r.text[:80])
     # Simulate a running task with streaming partial.
     conn = mainmod.db()
     conn.execute("INSERT OR REPLACE INTO tasks VALUES (?,?,?,?,datetime('now'))",
