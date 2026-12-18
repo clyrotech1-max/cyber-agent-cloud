@@ -123,7 +123,11 @@ def _connect_raw():
                 conn = _pg_pool.pop()
                 if not conn.closed:
                     return conn, True
-        return psycopg.connect(_pg_conninfo(url), connect_timeout=10), True
+        # prepare_threshold=None: Neon pooler is PgBouncer in transaction
+        # mode - server-side prepared statements break across pooled
+        # connections (register 500 on v0.7.8). Disable them.
+        return psycopg.connect(_pg_conninfo(url), connect_timeout=10,
+                               prepare_threshold=None), True
     os.makedirs(_data_dir(), exist_ok=True)
     conn = sqlite3.connect(os.path.join(_data_dir(), "tasks.db"), timeout=10)
     return conn, False
