@@ -148,7 +148,7 @@ async def test_fast_referent_and_natural():
     out_dup = await rt_dup.run()
     check("duplicate-noop: no memory label", out_dup.get("memory_updates") == [],
           str(out_dup.get("memory_updates")))
-    check("fast call capped+json", captured["kw"].get("max_output_tokens") == 900
+    check("fast call capped+json", captured["kw"].get("max_output_tokens") == 700
           and captured["kw"].get("json_mode") is True, str(captured["kw"]))
 
     # English question -> prompt rules demand English + natural, no memory talk
@@ -202,7 +202,7 @@ def test_memory_patch_endpoint():
     r = c.post("/user/memories", json={"fact": "yad rkh isko"}, headers=h)
     check("POST command fact rejected", r.status_code == 400, r.text[:120])
     r = c.get("/health")
-    check("health 0.7.1", r.json().get("version") == "0.7.1", r.text[:80])
+    check("health 0.7.2", r.json().get("version") == "0.7.2", r.text[:80])
     c.delete("/auth/account", headers=h)
 
 

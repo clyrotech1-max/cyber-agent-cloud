@@ -344,7 +344,7 @@ def test_rebrand():
     from fastapi.testclient import TestClient
     c = TestClient(mainmod.app)
     h = c.get("/health").json()
-    check("health version is 0.7.1", h.get("version") == "0.7.1", str(h.get("version")))
+    check("health version is 0.7.2", h.get("version") == "0.7.2", str(h.get("version")))
     check("health service field unchanged",
           h.get("service") == "cybnet-ai-cloud", str(h.get("service")))
     import app.fetch as fetchmod
