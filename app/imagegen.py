@@ -1,4 +1,4 @@
-"""Image generation (v0.7.13): optional OpenAI GPT Image first when OPENAI_API_KEY set (later), prompt enrichment via Gemini text, then Gemini image models first (existing server
+"""Image generation (v0.7.14): optional OpenAI GPT Image first when OPENAI_API_KEY set (later), prompt enrichment via Gemini text, then Gemini image models first (existing server
 key), then free Pollinations (retries on its shared-IP rate limit), then
 anonymous AI Horde. Honest failure - never a fake image. Free-tier Gemini
 image quota may be 0 / billing-gated and Pollinations rate-limits shared
@@ -94,17 +94,35 @@ def _downscale_data_url(data):
 
 
 
+
+_PRIVATE_RE = [
+    (re.compile(r"https?://\S+|www\.\S+", re.I), "a website"),
+    (re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+"), "a person"),
+    (re.compile(r"\b(?:[a-z0-9-]+\.)+(?:com|net|org|io|ai|online|pk|co|dev|app|site|xyz|info|me|tv|gg|cloud)\b", re.I), "a website"),
+    (re.compile(r"@[A-Za-z0-9_]{2,}"), "a person"),
+]
+
+def _strip_private(prompt):
+    """Remove URLs/domains/emails/usernames so private details never leak
+    into the generated image as readable text."""
+    out = str(prompt or "")
+    for rx, repl in _PRIVATE_RE:
+        out = rx.sub(repl, out)
+    return " ".join(out.split())
+
 async def _enrich_prompt(api_key, prompt, aspect):
     """Expand vague prompts into a detailed visual brief via Gemini text.
     Falls back to a heuristic brief. Never invents a person/subject the
     user did not ask for (the 'image of pakistan' -> random girl bug)."""
+    prompt = _strip_private(prompt)
+    wants_text = bool(re.search(r"\b(text|words?|likha|likho|title|poster text|sign ?board|banner text)\b", prompt, re.I))
     brief = (
         "Rewrite this image request as ONE detailed image-generation prompt "
         "(60-110 words, English, output only the prompt). Keep the user's exact "
         "subject and intent; add composition, setting, lighting, colours, style "
         "and quality details. If the subject is a country/place, show its iconic "
         "landmarks, landscape and flag colours, NOT a random person. Do not add "
-        "people, text, logos or watermarks unless the user asked for them. "
+        "people, logos or watermarks unless the user asked for them. " + ("Only the exact text the user asked for may appear; no other readable text, no URLs, domains, emails or usernames. " if wants_text else "Absolutely NO readable text, letters, numbers, URLs, domains, emails, usernames or signage anywhere in the image. ") + "Never include private or personal details. "
         f"Aspect ratio {aspect}. Request: {prompt}")
     if api_key:
         try:
@@ -112,13 +130,14 @@ async def _enrich_prompt(api_key, prompt, aspect):
             text, _ = await GeminiProvider(api_key).generate(
                 brief, timeout=15, max_output_tokens=300)
             text = " ".join(str(text).strip().strip('"').split())
+            text = _strip_private(text)
             if 40 <= len(text) <= 1200:
                 return text, True
         except Exception:
             pass
     return (f"{prompt}, highly detailed, sharp focus, rich colours, "
             "professional composition, cinematic lighting, ultra detailed, "
-            "no random people, no text, no watermark"), False
+            "no random people, no readable text, no letters, no numbers, no URLs, no domains, no watermark"), False
 
 
 async def _gemini_image(api_key, prompt, aspect, edit_images=None, timeout=60):
