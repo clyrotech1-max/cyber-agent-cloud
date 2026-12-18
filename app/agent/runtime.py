@@ -8,7 +8,10 @@ from ..providers.gemini import GeminiProvider
 from ..scan import run_full_scan
 from ..fetch import fetch_url, web_search
 from .. import auth as authmod
-from ..fastchat import sanitize_history, needs_tools, parse_fast_reply, has_remember_intent, user_message_part
+from ..fastchat import (sanitize_history, needs_tools, parse_fast_reply,
+                        has_remember_intent, user_message_part,
+                        extract_partial_reply, already_known_referent,
+                        is_clarification_reply)
 SYSTEM = """You are Avin, a cloud autonomous agent. You work by calling tools.
 LANGUAGE: Reply in the exact script and language the user used: Roman Urdu (Latin letters) in -> Roman Urdu out; Urdu script in -> Urdu script out; English in -> English out. Never switch scripts - a Roman Urdu question gets a Roman Urdu answer, never Urdu script. If the user explicitly asks for a language, stay in that language for the whole conversation. The website UI is English, but your chat replies follow the user's language.
 NO FABRICATION - report only what tools actually returned: Never claim a site, search engine, or service blocked you, timed out, or refused access unless a tool call actually returned that exact block or error - quote the tool's own words and stop there. Never invent a technical excuse for not knowing something. If the user asks about a website and gives no URL, first use web_search to find it, then fetch_url to read it; if search finds nothing, ask the user for the link. If a tool fails, say exactly what it returned. Never guess a URL, a fact, or a reason - say you do not know and ask.
@@ -47,10 +50,11 @@ LANGUAGE: Match the user's CURRENT message exactly - English question -> English
 NATURAL: Never mention memory, saved facts, or system internals ("meri memory mein save hai", "as per my memory", "saved memories ke mutabiq" are banned). Just use what you know naturally: "You're Hammad." Mention remembering ONLY when the user asks you to remember/forget or asks what you remember, and keep it short ("Yaad rakh liya." / "Done, I'll remember that.").
 FORMAT: Plain natural answer, markdown only where it helps. NO verdict quote, NO Findings/Fix/report sections, no headings for simple chat. Short unless the user asks for detail.
 HONESTY: Never invent facts, URLs, or live information. You have no live web access in this reply - if the user needs current/live data, say so plainly and offer to check.
-Reply with ONLY one JSON object: {"reply": "your answer", "memory_ops": [{"action": "save|forget|update", "fact": "standalone fact", "category": "profile|preference|project|instruction|fact"}]}
+Reply with ONLY one JSON object, "reply" FIRST: {"reply": "your answer", "memory_ops": [{"action": "save|forget|update", "fact": "standalone fact", "category": "profile|preference|project|instruction|fact"}]}
 MEMORY OPS rules:
 - Resolve referents ("isko", "ye", "this", "that") from the recent conversation and save the ACTUAL standalone fact, e.g. "User ka favourite colour blue hai." NEVER save the command itself ("yad rkh isko", "remember this").
-- If it is genuinely unclear what to remember, save nothing and ask what exactly to remember.
+- If the thing to remember is ALREADY in "What you know about the user" above (it was auto-saved when stated), just confirm naturally and briefly ("Yaad hai, fikar na karo." / "Got it, I remember.") - do NOT ask what to remember, do NOT emit a duplicate op.
+- Only if it is genuinely unclear what to remember AND nothing in the conversation or known facts matches, save nothing and ask what exactly to remember.
 - Auto-save durable facts, preferences and standing instructions the user states about themselves, even without an explicit "remember" (name, favourites, projects, how they like things done). Use "update" when a fact changes an older one, "forget" when asked to forget (fact = the thing to forget, resolved from context).
 - Do NOT save small talk, temporary states, or one-off task details. NEVER save passwords, API keys, OTPs or card numbers - if asked, refuse that part politely in the reply and emit no op for it.
 - memory_ops is [] when nothing durable was stated."""
@@ -99,6 +103,7 @@ class AgentRuntime:
         self.provider = GeminiProvider(settings.gemini_api_key, settings.gemini_model)
         self.steps = []; self.cancelled = False
         self.memory_updates = []  # actually-applied ops, for the UI label
+        self.partial_text = ""  # v0.7.2: streaming fast-chat reply so far
         # Attachments (v0.6): files uploaded with the task, stored under
         # uploads/ in this task's workspace. Text/PDF content is injected
         # into the task line; images are sent to Gemini as inlineData.
@@ -193,7 +198,7 @@ class AgentRuntime:
             lines.append(f"{who}: {m['text']}")
         return "\nRecent conversation:\n" + "\n".join(lines)
 
-    async def _fast_chat(self, on_step=None):
+    async def _fast_chat(self, on_step=None, on_partial=None):
         """One compact Gemini call for messages that need no tools.
         Returns structured {reply, memory_ops}; ops are validated and
         applied server-side (command-guard, secret-guard, dedupe)."""
@@ -215,15 +220,42 @@ class AgentRuntime:
             + (f"\nContext:\n{prefix.strip()}" if prefix.strip() else "")
             + mem_block + lang_line + self._history_block()
             + f"\n\nUser: {user_text.strip()}\nAvin (JSON only):")
-        try:
-            raw, model = await self._generate(
-                prompt, timeout=15, max_output_tokens=900, json_mode=True)
-        except Exception as e:
-            return {"status": "failed", "error": str(e), "steps": self.steps,
-                    "attachments": self.attachments}
+        raw, model = None, None
+        stream = getattr(self.provider, "generate_stream", None)
+        if stream is not None and getattr(self.provider, "key", None):
+            def _on_raw(accumulated):
+                partial = extract_partial_reply(accumulated)
+                if partial and partial != self.partial_text:
+                    self.partial_text = partial
+                    if on_partial:
+                        on_partial(partial)
+            try:
+                raw, model = await stream(
+                    prompt, timeout=15, max_output_tokens=700,
+                    json_mode=True, on_text=_on_raw)
+            except Exception:
+                raw, model = None, None  # fall back below, never lose reply
+        if not raw:
+            try:
+                raw, model = await self._generate(
+                    prompt, timeout=15, max_output_tokens=700, json_mode=True)
+            except Exception as e:
+                return {"status": "failed", "error": str(e), "steps": self.steps,
+                        "attachments": self.attachments}
         if self.cancelled:
             return {"status": "cancelled", "steps": self.steps}
         reply, ops = parse_fast_reply(raw)
+        # v0.7.2 polish: fact stated earlier was auto-saved, then user said
+        # "yad rkh isko" - confirm naturally, never ask "kya yaad rakhna
+        # hai?", no duplicate save, no Memory-updated label (ops stay []).
+        if (not ops and has_remember_intent(self.prompt)
+                and is_clarification_reply(reply)
+                and already_known_referent(self.history, self.memories)):
+            reply = ("Yaad hai, fikar na karo."
+                     if "log in" in login_message(self.prompt).lower()
+                     and any(w in user_message_part(self.prompt).lower()
+                             for w in ("yad", "yaad", "rkh", "rakh"))
+                     else "Got it, I remember.")
         results = []
         if ops and self.authed and self.user_id:
             results = authmod.apply_memory_ops(self.user_id, ops)
@@ -299,11 +331,11 @@ class AgentRuntime:
                     continue
                 raise LLMJsonError(f"LLM returned invalid JSON after 3 attempts (model {model}, raw: {text[:300]!r})")
         raise LLMJsonError(f"LLM returned no JSON, raw: {last_raw[:300]!r}")
-    async def run(self, on_step=None):
+    async def run(self, on_step=None, on_partial=None):
         if self.cancelled:
             return {"status": "cancelled", "steps": self.steps}
         if not needs_tools(self.prompt, self.target, bool(self.attachments)):
-            return await self._fast_chat(on_step=on_step)
+            return await self._fast_chat(on_step=on_step, on_partial=on_partial)
         history = []
         t0 = time.time()
         for step_no in range(1, self.s.max_steps + 1):
