@@ -11,7 +11,7 @@ from .. import auth as authmod
 from ..fastchat import (sanitize_history, needs_tools, parse_fast_reply,
                         has_remember_intent, user_message_part,
                         extract_partial_reply, already_known_referent,
-                        is_clarification_reply)
+                        is_clarification_reply, instant_reply)
 SYSTEM = """You are Avin, a cloud autonomous agent. You work by calling tools.
 LANGUAGE: Reply in the exact script and language the user used: Roman Urdu (Latin letters) in -> Roman Urdu out; Urdu script in -> Urdu script out; English in -> English out. Never switch scripts - a Roman Urdu question gets a Roman Urdu answer, never Urdu script. If the user explicitly asks for a language, stay in that language for the whole conversation. The website UI is English, but your chat replies follow the user's language.
 NO FABRICATION - report only what tools actually returned: Never claim a site, search engine, or service blocked you, timed out, or refused access unless a tool call actually returned that exact block or error - quote the tool's own words and stop there. Never invent a technical excuse for not knowing something. If the user asks about a website and gives no URL, first use web_search to find it, then fetch_url to read it; if search finds nothing, ask the user for the link. If a tool fails, say exactly what it returned. Never guess a URL, a fact, or a reason - say you do not know and ask.
@@ -115,11 +115,17 @@ class AgentRuntime:
         # saved facts (newest first, max 20) so the agent recalls them.
         # Guests get no memory - tool use is login-gated anyway.
         self.memories = []
+        self.profile_name = None
         if authed and user_id:
             try:
                 self.memories = authmod.list_memories(user_id, limit=20)
             except Exception:
                 self.memories = []
+            try:
+                self.profile_name = (authmod.get_user_settings(user_id)
+                                     .get("displayName") or None)
+            except Exception:
+                self.profile_name = None
     def attach_files(self, files_meta):
         """Attach already-saved uploads (each {name, size, kind, mime, rel}).
         Builds the prompt block (text/PDF content injected) and the image
@@ -338,6 +344,25 @@ class AgentRuntime:
         if self.cancelled:
             return {"status": "cancelled", "steps": self.steps}
         if not needs_tools(self.prompt, self.target, bool(self.attachments)):
+            # v0.7.4: trivial intents answered locally, no LLM call -
+            # Gemini free-tier TTFT made even greetings take 4.5-6.3s.
+            reply = instant_reply(self.prompt, memories=self.memories,
+                                  profile_name=self.profile_name,
+                                  seed=self.task_id)
+            if reply is not None:
+                self.partial_text = reply
+                if on_partial:
+                    on_partial(reply)
+                rec = {"step": 1, "plan": "instant reply", "tool": "instant",
+                       "args": {}, "observation": "instant reply (no LLM call)",
+                       "model": "instant"}
+                self.steps.append(rec)
+                if on_step:
+                    on_step(rec)
+                return {"status": "completed", "result": reply,
+                        "steps": self.steps, "memory_updates": [],
+                        "files": self.ws.list_files(),
+                        "attachments": self.attachments}
             return await self._fast_chat(on_step=on_step, on_partial=on_partial)
         history = []
         t0 = time.time()
