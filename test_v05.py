@@ -84,7 +84,7 @@ async def test_json_repair_graceful():
     async def fake_nojson(prompt, timeout=20):
         return "just some plain text, no braces", "stub-model"
 
-    rt2 = AgentRuntime(settings, "j3", "ye kya hai", authed=True, user_id=None)
+    rt2 = AgentRuntime(settings, "j3", "example.com scan kro", authed=True, user_id=None)
     rt2.provider.generate = fake_nojson
     out2 = await rt2.run()
     check("no-JSON x3 -> completed not failed",
@@ -344,7 +344,7 @@ def test_rebrand():
     from fastapi.testclient import TestClient
     c = TestClient(mainmod.app)
     h = c.get("/health").json()
-    check("health version is 0.7", h.get("version") == "0.7", str(h.get("version")))
+    check("health version is 0.7.1", h.get("version") == "0.7.1", str(h.get("version")))
     check("health service field unchanged",
           h.get("service") == "cybnet-ai-cloud", str(h.get("service")))
     import app.fetch as fetchmod
