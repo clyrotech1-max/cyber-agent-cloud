@@ -6,8 +6,10 @@ JSON tool protocol), so a greeting took ~6s and "yad rkh isko" took two
 LLM calls and saved the command itself because no chat history was sent.
 Messages that need no tools now take ONE compact Gemini call with the
 recent conversation, and memory changes come back as structured ops."""
+import hashlib
 import json
 import re
+import time
 
 MAX_HISTORY_MESSAGES = 12
 MAX_HISTORY_CHARS_PER_MESSAGE = 1200
@@ -123,6 +125,13 @@ def parse_fast_reply(raw):
                 return obj["reply"].strip(), ops if isinstance(ops, list) else []
         except Exception:
             pass
+    # v0.7.4 leak guard: truncated/invalid structured JSON must NEVER reach
+    # the user raw (live bug: '{"reply": "Ek dafa ka zikr hai...' shown).
+    # Extract whatever reply text is present (complete or truncated prefix);
+    # any trailing memory_ops fragment is dropped with the JSON shell.
+    if candidate.lstrip().startswith("{"):
+        extracted = extract_partial_reply(candidate).strip()
+        return extracted, []
     return text, []
 
 
@@ -234,3 +243,199 @@ def already_known_referent(history, memories):
 
 def is_clarification_reply(reply):
     return bool(_CLARIFY_RE.search(reply or ""))
+
+
+# --- v0.7.4: instant deterministic replies ---------------------------------
+# Gemini free-tier TTFT is the bottleneck (live totals 4.5-6.3s even hedged;
+# first_text never observed). Trivial intents that need no intelligence are
+# answered locally in <100ms with NO LLM call. Strictly full-message matches:
+# "hello, scan example.com" or "hello how are you, mujhe kahani sunao" carry
+# a real task/question and fall through to the LLM path unchanged.
+
+_ROMAN_MARKERS = {
+    "kya", "kia", "hai", "hain", "ho", "hun", "hu", "kon", "kaun", "tum",
+    "aap", "ap", "mera", "meri", "mujhe", "mujhy", "kese", "kaise", "kesy",
+    "acha", "theek", "shukriya", "salam", "alaikum", "batao", "sakte",
+    "sakty", "skty", "kar", "kro", "karo", "kr", "nahi", "bhi", "aur",
+    "haal", "naam", "walaikum", "assalam", "khuda", "hafiz", "allah",
+}
+
+
+def _normalize(text):
+    t = (text or "").strip().lower()
+    t = re.sub(r"[!?.…,;:]+", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    return t
+
+
+def detect_language(text):
+    """'ur-script' | 'roman' | 'en' from the user's own message."""
+    if any("\u0600" <= ch <= "\u06ff" for ch in (text or "")):
+        return "ur-script"
+    words = set(re.findall(r"[a-z']+", (text or "").lower()))
+    return "roman" if words & _ROMAN_MARKERS else "en"
+
+
+_GREETING = (r"(hello+|hi+|hey+|hy|salam|assalam o alaikum|assalamualaikum|"
+             r"asalam o alaikum|walaikum assalam|aoa|good morning|good evening|"
+             r"good afternoon|السلام علیکم|سلام)")
+_HOW = (r"(how are you|how r u|how are u|hows it going|how is it going|"
+        r"kese ho|kaise ho|kesy ho|kya haal hai|kya hal hai|haal kaisa hai|"
+        r"theek ho|آپ کیسے ہیں|کیسے ہو|کیا حال ہے)")
+_INSTANT_PATTERNS = [
+    ("greeting", re.compile(
+        rf"^{_GREETING}( avin)?( {_HOW})?( avin)?$|^{_HOW}( avin)?$")),
+    ("who_are_you", re.compile(
+        r"^(who are you|what are you|tum kon ho|tum kaun ho|aap kon hain|"
+        r"ap kon ho|aap kaun hain|tumhara naam kya hai|apka naam kya hai|"
+        r"what is your name|whats your name|تم کون ہو|آپ کون ہیں|"
+        r"تمہارا نام کیا ہے)( avin)?$")),
+    ("who_am_i", re.compile(
+        r"^(who am i|who i am|hey who am i|main kon hun|main kon hu|"
+        r"mein kon hun|mera naam kya hai|mujhe jante ho|mujhy janty ho|"
+        r"do you know me|do you know my name|what is my name|whats my name|"
+        r"میں کون ہوں|میرا نام کیا ہے)$")),
+    ("thanks", re.compile(
+        r"^(thanks|thank you|thankyou|thx|shukriya|bohat shukriya|"
+        r"bahut shukriya|شکریہ|بہت شکریہ)( avin| bhai| yar| yaar)?$")),
+    ("bye", re.compile(
+        r"^(bye|goodbye|good bye|see you|allah hafiz|khuda hafiz|"
+        r"phir milte hain|اللہ حافظ|خدا حافظ)( avin)?$")),
+    ("ack", re.compile(
+        r"^(ok|okay|acha|achha|theek hai|theek|thik hai|sahi hai|sahi|"
+        r"got it|understood|hmm|اچھا|ٹھیک ہے|صحیح ہے)$")),
+    ("capabilities", re.compile(
+        r"^(what can you do|what do you do|tum kya kar sakte ho|"
+        r"tum kya kr skty ho|aap kya kar sakte hain|ap kya kr skty ho|"
+        r"tum kya kya kar sakte ho|kya kya kar sakte ho|"
+        r"تم کیا کر سکتے ہو|آپ کیا کر سکتے ہیں)( avin)?$")),
+]
+
+_INSTANT_REPLIES = {
+    "greeting": {
+        "en": ["Hey! I'm doing well, thanks. What can I do for you?",
+               "Hello! All good here. How can I help?",
+               "Hi there! Ready when you are — what's up?"],
+        "roman": ["Salam! Main theek hun, shukriya. Batao, kya karna hai?",
+                  "Walaikum assalam! Sab theek hai. Aaj kya kaam hai?",
+                  "Hello! Main bilkul theek. Tum batao, kya madad karun?"],
+        "ur-script": ["وعلیکم السلام! میں ٹھیک ہوں، شکریہ۔ بتائیے، کیا کام ہے؟",
+                      "سلام! سب ٹھیک ہے۔ آج کیا مدد کروں؟"],
+    },
+    "who_are_you": {
+        "en": ["I'm Avin, your personal cloud agent — I can chat, remember "
+               "what matters to you, check your websites, and get tasks done.",
+               "Avin here — your own AI agent for chat, tasks, and keeping "
+               "track of your things."],
+        "roman": ["Main Avin hun, tumhara apna cloud agent — baat cheet, "
+                  "kaam, aur tumhari cheezein yaad rakhna, sab mere zimme.",
+                  "Avin hun main — tumhara personal agent. Chat bhi, kaam bhi."],
+        "ur-script": ["میں ایون ہوں، آپ کا اپنا کلاؤڈ ایجنٹ — بات چیت، کام، "
+                      "اور آپ کی چیزیں یاد رکھنا میرے ذمے ہے۔"],
+    },
+    "thanks": {
+        "en": ["Anytime!", "You're welcome!", "Happy to help."],
+        "roman": ["Koi baat nahi!", "Khushi hui madad karke.",
+                  "Hamesha hazir hun."],
+        "ur-script": ["کوئی بات نہیں!", "خوشی ہوئی مدد کر کے۔"],
+    },
+    "bye": {
+        "en": ["Bye! I'll be here when you need me.",
+               "See you soon. Take care!"],
+        "roman": ["Allah hafiz! Jab zaroorat ho, main yahin hun.",
+                  "Phir milte hain, apna khayal rakhna."],
+        "ur-script": ["اللہ حافظ! جب ضرورت ہو، میں یہیں ہوں۔"],
+    },
+    "ack": {
+        "en": ["Got it.", "Alright.", "Okay."],
+        "roman": ["Theek hai.", "Acha, samajh gaya.", "Sahi hai."],
+        "ur-script": ["ٹھیک ہے۔", "اچھا، سمجھ گیا۔"],
+    },
+    "capabilities": {
+        "en": ["Quite a bit:\n- Chat and answer questions, in your language\n"
+               "- Remember your preferences and instructions\n"
+               "- Security-check your own websites (headers, SSL, exposed files)\n"
+               "- Read pages, files and images you share\n"
+               "- Work on tasks in the cloud while you watch\n\n"
+               "Try me — give me a task."],
+        "roman": ["Bohat kuch:\n- Tumhari zuban mein baat cheet aur sawalon ke jawab\n"
+                  "- Tumhari pasand aur instructions yaad rakhna\n"
+                  "- Tumhari apni websites ka security check (headers, SSL, exposed files)\n"
+                  "- Pages, files aur images parh kar batana\n"
+                  "- Cloud par tasks karna, tum dekhte raho\n\n"
+                  "Ek task de kar dekho."],
+        "ur-script": ["بہت کچھ:\n- آپ کی زبان میں بات چیت اور سوالوں کے جواب\n"
+                      "- آپ کی پسند اور ہدایات یاد رکھنا\n"
+                      "- آپ کی اپنی ویب سائٹس کا سیکیورٹی چیک\n"
+                      "- صفحات، فائلیں اور تصاویر پڑھ کر بتانا\n\n"
+                      "ایک کام دے کر دیکھیے۔"],
+    },
+}
+
+_NAME_PATTERNS = [
+    re.compile(r"(?:user'?s name is|name is)\s+([A-Za-z][A-Za-z .'-]{0,40})", re.I),
+    re.compile(r"(?:user ka naam|mera naam|naam)\s+([A-Za-z][A-Za-z .'-]{0,40}?)\s+hai", re.I),
+]
+
+
+def _known_name(memories, profile_name=None):
+    if profile_name and str(profile_name).strip():
+        return str(profile_name).strip()[:80]
+    facts = [m.get("fact", "") for m in (memories or [])
+             if isinstance(m, dict)]
+    # Profile-category facts first, then the rest.
+    ordered = [m.get("fact", "") for m in (memories or [])
+               if isinstance(m, dict) and m.get("category") == "profile"] + facts
+    for fact in ordered:
+        for pat in _NAME_PATTERNS:
+            m = pat.search(fact or "")
+            if m:
+                name = m.group(1).strip(" .")
+                # Trim trailing clause words the regex may have swallowed.
+                name = re.split(r"\s+(and|aur|who|jo)\s+", name)[0].strip()
+                if name and len(name.split()) <= 4:
+                    return name
+    return None
+
+
+def instant_reply(prompt, memories=None, profile_name=None, seed=None):
+    """Deterministic reply for trivial intents, or None to use the LLM.
+    Full-message match only; anything substantive returns None."""
+    text = user_message_part(prompt)
+    if not text or len(text) > 80:
+        return None
+    norm = _normalize(text)
+    if not norm:
+        return None
+    intent = None
+    for name, pat in _INSTANT_PATTERNS:
+        if pat.match(norm):
+            intent = name
+            break
+    if not intent:
+        return None
+    lang = detect_language(text)
+    if intent == "who_am_i":
+        known = _known_name(memories, profile_name)
+        if known:
+            variants = {
+                "en": [f"You're {known}.", f"You are {known}, of course."],
+                "roman": [f"Tum {known} ho.", f"Aap {known} hain."],
+                "ur-script": [f"آپ {known} ہیں۔"],
+            }
+        else:
+            variants = {
+                "en": ["I don't think we've been introduced yet — what's your name?",
+                       "You haven't told me your name yet. What should I call you?"],
+                "roman": ["Abhi tak tum ne apna naam nahi bataya — kya naam hai tumhara?",
+                          "Naam to batao pehle, phir sahi pehchan hogi."],
+                "ur-script": ["ابھی تک آپ نے اپنا نام نہیں بتایا — آپ کا نام کیا ہے؟"],
+            }
+        options = variants[lang]
+    else:
+        options = _INSTANT_REPLIES[intent][lang]
+    if len(options) == 1:
+        return options[0]
+    key = f"{intent}|{norm}|{seed if seed is not None else int(time.time() // 3600)}"
+    idx = int(hashlib.md5(key.encode()).hexdigest(), 16) % len(options)
+    return options[idx]
