@@ -407,7 +407,7 @@ class AgentRuntime:
             if on_step:
                 on_step(self.steps[-1])
             return {"status": "completed",
-                    "result": f"Ye rahi tumhari image — \"{img_prompt}\" ({aspect}, {img['provider']}). Download ya variation ke liye neeche buttons hain.",
+                    "result": "",
                     "image": img, "steps": self.steps, "memory_updates": [],
                     "files": self.ws.list_files(),
                     "attachments": self.attachments}
