@@ -112,6 +112,7 @@ class AgentRuntime:
         self.steps = []; self.cancelled = False
         self.memory_updates = []  # actually-applied ops, for the UI label
         self.partial_text = ""  # v0.7.2: streaming fast-chat reply so far
+        self.phase = "working"  # realtime mascot status phase
         # Attachments (v0.6): files uploaded with the task, stored under
         # uploads/ in this task's workspace. Text/PDF content is injected
         # into the task line; images are sent to Gemini as inlineData.
@@ -240,6 +241,7 @@ class AgentRuntime:
             def _on_raw(accumulated):
                 partial = extract_partial_reply(accumulated)
                 if partial and partial != self.partial_text:
+                    self.phase = "writing"
                     self.partial_text = partial
                     if on_partial:
                         on_partial(partial)
@@ -394,6 +396,7 @@ class AgentRuntime:
         from ..fastchat import user_message_part as _ump
         is_image, img_prompt, aspect = detect_image_prompt(_ump(self.prompt))
         if is_image and self.authed:
+            self.phase = "creating_image"
             edit = self._image_parts[:1] if self._image_parts else None
             try:
                 img = await generate_image(self.s.gemini_api_key, img_prompt,
@@ -446,6 +449,7 @@ class AgentRuntime:
             if self.cancelled:
                 return {"status": "cancelled", "steps": self.steps}
             tool, args = step.get("tool", "finish"), step.get("args", {}) or {}
+            self.phase = {"scan": "scanning", "fetch_url": "searching", "web_search": "searching", "finish": "writing"}.get(tool, "working")
             # Login gate (hard enforcement): a logged-out user gets chat
             # answers only - any work needing tools stops here with the
             # login message, even if the model tried a tool first.
