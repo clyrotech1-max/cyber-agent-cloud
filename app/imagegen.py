@@ -1,4 +1,4 @@
-"""Image generation (v0.7.12): optional OpenAI GPT Image first when OPENAI_API_KEY set (later), prompt enrichment via Gemini text, then Gemini image models first (existing server
+"""Image generation (v0.7.13): optional OpenAI GPT Image first when OPENAI_API_KEY set (later), prompt enrichment via Gemini text, then Gemini image models first (existing server
 key), then free Pollinations (retries on its shared-IP rate limit), then
 anonymous AI Horde. Honest failure - never a fake image. Free-tier Gemini
 image quota may be 0 / billing-gated and Pollinations rate-limits shared
@@ -256,35 +256,44 @@ async def _pollinations_image(prompt, aspect, seed=None, timeout=75, enhance=Fal
     base_seed = seed if seed is not None else random.randint(1, 999999)
     waited = 0.0
     last_status = None
+    poll_key = _env_key("POLLINATIONS_API_KEY")
+    use_key = bool(poll_key)
     async with httpx.AsyncClient(follow_redirects=True, trust_env=False) as client:
-        for attempt in range(POLLINATIONS_RETRIES + 1):
+        attempt = 0
+        while attempt <= POLLINATIONS_RETRIES:
             # Vary the seed per attempt: a fresh seed can dodge a cached
             # rate-limit response for the exact same URL.
-            poll_key = _env_key("POLLINATIONS_API_KEY")
             q = {
                 "model": "flux", "width": w, "height": h,
                 "seed": base_seed + attempt, "nologo": "true",
                 "private": "true", "safe": "true",
                 "enhance": "true" if enhance else "false",
                 "negative_prompt": NEGATIVE_PROMPT}
-            if poll_key:
+            if use_key:
                 q["token"] = poll_key
             params = urllib.parse.urlencode(q)
             url = (f"https://image.pollinations.ai/prompt/"
                    f"{urllib.parse.quote(prompt)}?{params}")
             try:
-                headers = {"Authorization": f"Bearer {poll_key}"} if poll_key else {}
+                headers = {"Authorization": f"Bearer {poll_key}"} if use_key else {}
                 r = await client.get(url, headers=headers, timeout=timeout)
             except Exception:
                 if attempt >= POLLINATIONS_RETRIES or waited >= POLLINATIONS_MAX_WAIT_S:
                     raise
                 wait = min(5 * (attempt + 1), POLLINATIONS_MAX_WAIT_S - waited)
                 await _sleep(wait); waited += wait
+                attempt += 1
                 continue
             last_status = r.status_code
             data = r.content or b""
             if r.status_code == 200:
                 return _validate_image(data, "Pollinations"), "Pollinations FLUX (free)"
+            # Installed free key may have $0 balance: 401/402/403 with key
+            # -> retry same prompt anonymously (no token/header) at once,
+            # without consuming a retry attempt, before giving up.
+            if use_key and r.status_code in (401, 402, 403):
+                use_key = False
+                continue
             # 402/429 = shared-IP free limit; 5xx = transient. Retry those.
             if r.status_code not in (402, 429, 500, 502, 503, 504):
                 break
@@ -294,6 +303,7 @@ async def _pollinations_image(prompt, aspect, seed=None, timeout=75, enhance=Fal
             if wait > POLLINATIONS_MAX_WAIT_S - waited:
                 break  # retrying before the limit resets only wastes a try
             await _sleep(wait); waited += wait
+            attempt += 1
     raise RuntimeError(f"Pollinations unavailable (HTTP {last_status})")
 
 
@@ -303,7 +313,7 @@ async def _horde_image(prompt, aspect, timeout=30,
     """AI Horde anonymous generation. Slow but genuinely free; last resort."""
     w, h = HORDE_ASPECTS.get(aspect, HORDE_ASPECTS["1:1"])
     headers = {"apikey": "0000000000",
-               "Client-Agent": "Avin:0.7.12:avin",
+               "Client-Agent": "Avin:0.7.13:avin",
                "Content-Type": "application/json"}
     payload = {"prompt": prompt + " ### " + NEGATIVE_PROMPT,
                "params": {"width": w, "height": h, "steps": 25, "n": 1, "cfg_scale": 7},
