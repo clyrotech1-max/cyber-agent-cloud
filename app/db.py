@@ -59,7 +59,7 @@ def _translate(sql):
 
 
 _SCHEMA = [
-    "CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, email TEXT UNIQUE, pw_hash TEXT, created TEXT)",
+    "CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, email TEXT UNIQUE, pw_hash TEXT, created TEXT, plan TEXT DEFAULT 'free')",
     "CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id TEXT, created INTEGER, expires INTEGER)",
     "CREATE TABLE IF NOT EXISTS user_data (user_id TEXT, key TEXT, value TEXT, PRIMARY KEY (user_id, key))",
     "CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY, user_id TEXT, fact TEXT, created_at TEXT, updated_at TEXT, category TEXT DEFAULT 'fact'{seq})",
@@ -145,7 +145,14 @@ def connect():
                 for stmt in _SCHEMA:
                     conn.execute(stmt.format(
                         seq=", seq BIGSERIAL" if is_pg else ""))
+                if is_pg:
+                    conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS plan TEXT DEFAULT 'free'")
                 if not is_pg:
+                    ucols = [r[1] for r in conn.execute(
+                        "PRAGMA table_info(users)").fetchall()]
+                    if "plan" not in ucols:
+                        conn.execute(
+                            "ALTER TABLE users ADD COLUMN plan TEXT DEFAULT 'free'")
                     # Additive migration for pre-v0.7.1 SQLite files.
                     cols = [r[1] for r in conn.execute(
                         "PRAGMA table_info(memories)").fetchall()]

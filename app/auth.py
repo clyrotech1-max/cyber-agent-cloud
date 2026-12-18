@@ -45,9 +45,11 @@ def _verify_password(pw, stored):
 
 
 def _public_user(row):
-    user = {"id": row[0], "email": row[1]}
+    user = {"id": row[0], "email": row[1], "plan": "free"}
     if len(row) > 2 and row[2]:
         user["created"] = row[2]
+    if len(row) > 3 and row[3]:
+        user["plan"] = row[3]
     return user
 
 
@@ -61,15 +63,15 @@ def _new_session(c, user_id):
 def register(email, password):
     email = (email or "").strip().lower()
     if not EMAIL_RE.match(email):
-        raise ValueError("Valid email likho, jaise name@example.com.")
+        raise ValueError("Enter a valid email, e.g. name@example.com.")
     if not password or len(password) < 8:
-        raise ValueError("Password kam az kam 8 characters ka ho.")
+        raise ValueError("Password must be at least 8 characters.")
     c = _db()
     try:
         if c.execute("SELECT id FROM users WHERE email=?", (email,)).fetchone():
-            raise ValueError("Is email par account pehly se hai — log in karein.")
+            raise ValueError("An account with this email already exists — log in instead.")
         uid = secrets.token_hex(8)
-        c.execute("INSERT INTO users VALUES (?,?,?,datetime('now'))", (uid, email, _hash_password(password)))
+        c.execute("INSERT INTO users (id,email,pw_hash,created,plan) VALUES (?,?,?,datetime('now'),'free')", (uid, email, _hash_password(password)))
         token = _new_session(c, uid)
         c.commit()
         created = c.execute("SELECT created FROM users WHERE id=?", (uid,)).fetchone()
@@ -82,14 +84,14 @@ def login(email, password):
     email = (email or "").strip().lower()
     c = _db()
     try:
-        row = c.execute("SELECT id, email, pw_hash, created FROM users WHERE email=?", (email,)).fetchone()
+        row = c.execute("SELECT id, email, pw_hash, created, plan FROM users WHERE email=?", (email,)).fetchone()
         if not row or not _verify_password(password or "", row[2]):
-            raise ValueError("Email ya password ghalat hai.")
+            raise ValueError("Incorrect email or password.")
         # Drop expired sessions opportunistically.
         c.execute("DELETE FROM sessions WHERE expires < ?", (int(time.time()),))
         token = _new_session(c, row[0])
         c.commit()
-        return _public_user((row[0], row[1], row[3])), token
+        return _public_user((row[0], row[1], row[3], row[4] if len(row) > 4 else None)), token
     finally:
         c.close()
 
@@ -100,7 +102,7 @@ def get_user_by_token(token):
     c = _db()
     try:
         row = c.execute(
-            "SELECT u.id, u.email, u.created FROM sessions s JOIN users u ON u.id = s.user_id "
+            "SELECT u.id, u.email, u.created, u.plan FROM sessions s JOIN users u ON u.id = s.user_id "
             "WHERE s.token=? AND s.expires > ?",
             (token, int(time.time())),
         ).fetchone()
@@ -122,12 +124,12 @@ def logout(token):
 
 def change_password(user_id, old_password, new_password):
     if not new_password or len(new_password) < 8:
-        raise ValueError("Naya password kam az kam 8 characters ka ho.")
+        raise ValueError("New password must be at least 8 characters.")
     c = _db()
     try:
         row = c.execute("SELECT pw_hash FROM users WHERE id=?", (user_id,)).fetchone()
         if not row or not _verify_password(old_password or "", row[0]):
-            raise ValueError("Purana password ghalat hai.")
+            raise ValueError("Current password is incorrect.")
         c.execute("UPDATE users SET pw_hash=? WHERE id=?", (_hash_password(new_password), user_id))
         c.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
         token = _new_session(c, user_id)
@@ -271,7 +273,7 @@ def save_user_settings(user_id, data):
     username = (allowed.get("username") or "").strip().lower()
     if username:
         if not USERNAME_RE.match(username):
-            raise ValueError("Username 3-24 characters ka ho: sirf chhoti abc, numbers aur underscore.")
+            raise ValueError("Username must be 3-24 characters: lowercase letters, numbers and underscore only.")
         allowed["username"] = username
     c = _db()
     try:
@@ -286,7 +288,7 @@ def save_user_settings(user_id, data):
                 except Exception:
                     continue
                 if isinstance(other, dict) and str(other.get("username") or "").lower() == username:
-                    raise ValueError("Ye username pehle se liya hua hai — koi aur choose karein.")
+                    raise ValueError("That username is already taken — choose another.")
         c.execute(
             "INSERT INTO user_data VALUES (?, 'settings', ?) "
             "ON CONFLICT(user_id, key) DO UPDATE SET value=excluded.value",
@@ -350,11 +352,11 @@ def _clean_category(category):
 def _validate_fact(fact):
     fact = re.sub(r"\s+", " ", (fact or "").strip())
     if not fact:
-        raise ValueError("Fact khali nahi ho sakta.")
+        raise ValueError("Fact cannot be empty.")
     if is_command_fact(fact):
-        raise ValueError("Ye sirf ek command hai, fact nahi — asal baat likhein jo yaad rakhni hai.")
+        raise ValueError("That is only a command, not a fact — write the actual thing to remember.")
     if _SECRET_RE.search(fact):
-        raise ValueError("Passwords, API keys aur OTP cloud memory mein save nahi hote.")
+        raise ValueError("Passwords, API keys and OTPs are never saved to cloud memory.")
     return fact[:500]
 
 

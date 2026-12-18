@@ -404,9 +404,9 @@ async def generate_image(api_key, prompt, aspect="1:1", edit_images=None):
     except Exception:
         if edit_images:
             raise RuntimeError(
-                "image edit abhi nahi ho saka — edit ke liye jo model chahiye "
-                "wo is waqt available nahi. Nayi image banana phir bhi chalega, "
-                "bas 'image banao: ...' likh do.")
+                "image editing is not available right now — the model needed for "
+                "edits is unavailable. Creating a new image still works, "
+                "just write 'create image: ...'.")
         try:
             data, provider = await _cloudflare_image(rich, aspect)
         except Exception:
@@ -419,8 +419,8 @@ async def generate_image(api_key, prompt, aspect="1:1", edit_images=None):
                     data, provider = await _horde_image(rich, aspect)
                 except Exception:
                     raise RuntimeError(
-                        "free image services is waqt busy hain, is liye image "
-                        "nahi ban saki. Thodi dair baad phir try karo — wahi prompt "
-                        "dobara bhej dena, ban jayegi.")
+                        "the free image services are busy right now, so the image "
+                        "could not be created. Please try again in a little while — "
+                        "send the same prompt again.")
     return {"dataUrl": _downscale_data_url(data), "prompt": prompt,
             "aspect": aspect, "provider": provider}

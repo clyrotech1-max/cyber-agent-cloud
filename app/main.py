@@ -8,7 +8,7 @@ from .agent.runtime import AgentRuntime
 from .scan import run_full_scan, build_report
 from . import auth as authmod
 from .fastchat import needs_tools, instant_reply, login_gate_reply
-app = FastAPI(title="Avin Cloud", version="0.7.15")
+app = FastAPI(title="Avin Cloud", version="0.7.16")
 # --- security headers (P0): added to EVERY response by middleware below.
 # HSTS has no preload (Render is the only ingress; preloading a free-tier
 # custom domain is out of scope). CSP is Report-Only first: Next.js static
@@ -23,7 +23,7 @@ SECURITY_HEADERS = {
 }
 # API paths get Cache-Control: no-store (never cache auth/task/scan data).
 # Static frontend files are served from "/" and are NOT in this list.
-_API_PREFIXES = ("/tasks", "/auth", "/user", "/scan", "/allowed-domains", "/health")
+_API_PREFIXES = ("/tasks", "/auth", "/user", "/scan", "/allowed-domains", "/health", "/billing")
 @app.middleware("http")
 async def _security_headers(request: Request, call_next):
     response = await call_next(request)
@@ -212,7 +212,7 @@ def add_allowed_domain(body: DomainIn, request: Request):
         return JSONResponse({"error": "Not logged in."}, status_code=401)
     d = add_extra_domain(body.domain)
     if not d:
-        return JSONResponse({"error": "Valid domain likho, jaise example.com."}, status_code=400)
+        return JSONResponse({"error": "Enter a valid domain, e.g. example.com."}, status_code=400)
     return {"ok": True, "domain": d, "allowed_domains": all_allowed_domains()}
 @app.delete("/allowed-domains/{domain}")
 def delete_allowed_domain(domain: str, request: Request):
@@ -225,7 +225,7 @@ _scan_hits = {}
 async def scan_endpoint(body: ScanIn, request: Request):
     # Work needs a login (the agent says so in chat when logged out).
     if not _current_user(request):
-        return JSONResponse({"login_required": True, "error": "Pehly login karein, phir scan hoga."}, status_code=401)
+        return JSONResponse({"login_required": True, "error": "Log in first, then I can scan."}, status_code=401)
     ip = (request.headers.get("x-forwarded-for") or "unknown").split(",")[0].strip()
     now = time.time()
     arr = [t for t in _scan_hits.get(ip, []) if now - t < 60]
@@ -234,7 +234,7 @@ async def scan_endpoint(body: ScanIn, request: Request):
         return JSONResponse({"error": "Rate limit: 10 scans per minute. Wait 1 minute and try again."}, status_code=429)
     host = _clean_domain(body.target or "")
     if not host or not _valid_domain(host):
-        return JSONResponse({"blocked": True, "reason": f"Valid domain likho, jaise example.com. Mila: {host or '(khali)'}"}, status_code=400)
+        return JSONResponse({"blocked": True, "reason": f"Enter a valid domain, e.g. example.com. Got: {host or '(empty)'}"}, status_code=400)
     if not _allowed(host, body.allowedDomains):
         return JSONResponse({"blocked": True, "reason": f"Target is not in the allowlist: {host}. Add your domain in the sidebar under 'Allowed Domains', or use example.com for the demo."}, status_code=403)
     started = time.time()
@@ -271,12 +271,16 @@ def _client_ip(request: Request):
     if xff:
         return xff.split(",")[-1].strip() or "unknown"
     return (request.client.host if request.client else "unknown") or "unknown"
-def _task_rate_check(ip):
+def _task_rate_check(ip, daily_limit=None):
     """Returns (allowed, error_message, retry_after_s). Records the hit
-    when allowed. Windows are checked smallest-first."""
+    when allowed. Windows are checked smallest-first. daily_limit (plan)
+    replaces the default 30/day window for logged-in users."""
     now = time.time()
     arr = [t for t in _task_hits.get(ip, []) if now - t < 86400]
-    for window, limit, label in _TASK_RATE_WINDOWS:
+    windows = [(w, (daily_limit if (daily_limit and w == 86400) else lim),
+                (f"{daily_limit} tasks per day" if (daily_limit and w == 86400) else label))
+               for w, lim, label in _TASK_RATE_WINDOWS]
+    for window, limit, label in windows:
         in_window = [t for t in arr if now - t < window]
         if len(in_window) >= limit:
             retry_after = int(window - (now - min(in_window))) + 1
@@ -287,7 +291,36 @@ def _task_rate_check(ip):
 @app.get("/health")
 def health():
     from .db import backend_name
-    return {"ok": True, "service": "cybnet-ai-cloud", "version": "0.7.15", "gemini_configured": bool(settings.gemini_api_key), "allowed_domains": settings.allowed_domains, "db": backend_name()}
+    return {"ok": True, "service": "cybnet-ai-cloud", "version": "0.7.16", "gemini_configured": bool(settings.gemini_api_key), "allowed_domains": settings.allowed_domains, "db": backend_name()}
+# --- billing / pricing (v0.7.16): plans + limits; checkout not connected
+# yet, upgrade = honest waitlist, never a fake payment success. ---
+from . import billing as billingmod
+@app.get("/billing/plans")
+def billing_plans():
+    return {"plans": billingmod.PLANS, "yearly_discount": billingmod.YEARLY_DISCOUNT,
+            "checkout": "coming_soon"}
+@app.get("/billing/me")
+def billing_me(request: Request):
+    u = _current_user(request)
+    if not u:
+        return JSONResponse({"error": "Not logged in."}, status_code=401)
+    plan = billingmod.plan_of(u)
+    return {"plan": plan, "usage": billingmod.get_usage(u["id"]),
+            "waitlist_plan": billingmod.waitlist_plan(u["id"]),
+            "checkout": "coming_soon"}
+class WaitlistIn(BaseModel):
+    plan: str = ""
+@app.post("/billing/waitlist")
+def billing_waitlist(body: WaitlistIn, request: Request):
+    u = _current_user(request)
+    if not u:
+        return JSONResponse({"error": "Not logged in."}, status_code=401)
+    try:
+        pid = billingmod.join_waitlist(u["id"], body.plan)
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    return {"ok": True, "waitlist_plan": pid,
+            "message": "You are on the waitlist. Checkout is coming soon — no payment was taken."}
 # --- file attachments (v0.6): POST /tasks accepts EITHER a JSON body
 # (as before) OR multipart/form-data with a `prompt` field plus one or
 # more `files` fields. Guests may chat but may NOT upload files.
@@ -308,7 +341,7 @@ async def create_task(request: Request):
     if token and not u:
         return JSONResponse(
             {"code": "session_expired",
-             "error": "Session expire ho gaya hai — dobara login karo."},
+             "error": "Session expired — please log in again."},
             status_code=401)
     ip = _client_ip(request)
     prompt, target, language, history = "", None, None, None
@@ -339,9 +372,9 @@ async def create_task(request: Request):
         language = body.get("language")
         history = body.get("history")
     if not prompt and not uploads:
-        return JSONResponse({"error": "Prompt likho — a prompt is required."}, status_code=400)
+        return JSONResponse({"error": "A prompt is required."}, status_code=400)
     if not prompt:
-        prompt = "Is attached file ko parho aur is ke bare mein batayo."
+        prompt = "Read the attached file and tell me about it."
     # Validate ALL uploads before creating the task (a rejected file must
     # not leave an orphan task behind).
     if len(uploads) > MAX_FILES:
@@ -393,9 +426,29 @@ async def create_task(request: Request):
         c.commit(); c.close()
         return {"task_id": tid, "status": "completed", "result": out,
                 "files": []}
-    allowed, msg, retry_after = _task_rate_check(ip)
+    # Plan limits (v0.7.16): logged-in users get their plan's daily
+    # task/image allowance; friendly upgrade message when hit.
+    is_image = False
+    try:
+        from .imagegen import detect_image_prompt
+        from .fastchat import user_message_part as _ump2
+        is_image = bool(detect_image_prompt(_ump2(prompt))[0])
+    except Exception:
+        is_image = False
+    if u:
+        ok_lim, lim_msg = billingmod.check_limits(u, is_image)
+        if not ok_lim:
+            return JSONResponse({"error": lim_msg, "code": "plan_limit",
+                                 "upgrade": "pricing"}, status_code=429)
+    daily = billingmod.plan_of(u)["limits"]["tasks_per_day"] if u else None
+    allowed, msg, retry_after = _task_rate_check(ip, daily_limit=daily)
     if not allowed:
         return JSONResponse({"error": msg}, status_code=429, headers={"Retry-After": str(retry_after)})
+    if u:
+        try:
+            billingmod.bump_usage(u["id"], tasks=1, images=1 if is_image else 0)
+        except Exception:
+            pass
     tid = uuid.uuid4().hex[:12]
     c = db(); c.execute("INSERT INTO tasks VALUES (?,?,?,?,datetime('now'))", (tid, prompt, "running", "")); c.commit(); c.close()
     # Login is optional to open/use the web, but agent WORK needs a login:
