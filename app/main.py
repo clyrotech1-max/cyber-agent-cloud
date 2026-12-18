@@ -7,7 +7,7 @@ from .config import settings, get_extra_domains, add_extra_domain, remove_extra_
 from .agent.runtime import AgentRuntime
 from .scan import run_full_scan, build_report
 from . import auth as authmod
-app = FastAPI(title="Avin Cloud", version="0.6")
+app = FastAPI(title="Avin Cloud", version="0.7")
 # --- security headers (P0): added to EVERY response by middleware below.
 # HSTS has no preload (Render is the only ingress; preloading a free-tier
 # custom domain is out of scope). CSP is Report-Only first: Next.js static
@@ -131,7 +131,10 @@ def user_save_settings(body: UserSettingsIn, request: Request):
     u = _current_user(request)
     if not u:
         return JSONResponse({"error": "Not logged in."}, status_code=401)
-    return {"ok": True, "settings": authmod.save_user_settings(u["id"], body.settings)}
+    try:
+        return {"ok": True, "settings": authmod.save_user_settings(u["id"], body.settings)}
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
 # --- per-user memories (v0.4): durable facts the agent learns. All
 # Bearer-authed; every fact is scoped to the logged-in user's id. ---
 class MemoryIn(BaseModel):
@@ -263,7 +266,7 @@ def _task_rate_check(ip):
     _task_hits[ip] = arr
     return True, None, None
 @app.get("/health")
-def health(): return {"ok": True, "service": "cybnet-ai-cloud", "version": "0.6", "gemini_configured": bool(settings.gemini_api_key), "allowed_domains": settings.allowed_domains}
+def health(): return {"ok": True, "service": "cybnet-ai-cloud", "version": "0.7", "gemini_configured": bool(settings.gemini_api_key), "allowed_domains": settings.allowed_domains}
 # --- file attachments (v0.6): POST /tasks accepts EITHER a JSON body
 # (as before) OR multipart/form-data with a `prompt` field plus one or
 # more `files` fields. Guests may chat but may NOT upload files.

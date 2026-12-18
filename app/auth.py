@@ -51,7 +51,10 @@ def _verify_password(pw, stored):
 
 
 def _public_user(row):
-    return {"id": row[0], "email": row[1]}
+    user = {"id": row[0], "email": row[1]}
+    if len(row) > 2 and row[2]:
+        user["created"] = row[2]
+    return user
 
 
 def _new_session(c, user_id):
@@ -75,7 +78,8 @@ def register(email, password):
         c.execute("INSERT INTO users VALUES (?,?,?,datetime('now'))", (uid, email, _hash_password(password)))
         token = _new_session(c, uid)
         c.commit()
-        return _public_user((uid, email)), token
+        created = c.execute("SELECT created FROM users WHERE id=?", (uid,)).fetchone()
+        return _public_user((uid, email, created[0] if created else None)), token
     finally:
         c.close()
 
@@ -84,14 +88,14 @@ def login(email, password):
     email = (email or "").strip().lower()
     c = _db()
     try:
-        row = c.execute("SELECT id, email, pw_hash FROM users WHERE email=?", (email,)).fetchone()
+        row = c.execute("SELECT id, email, pw_hash, created FROM users WHERE email=?", (email,)).fetchone()
         if not row or not _verify_password(password or "", row[2]):
             raise ValueError("Email ya password ghalat hai.")
         # Drop expired sessions opportunistically.
         c.execute("DELETE FROM sessions WHERE expires < ?", (int(time.time()),))
         token = _new_session(c, row[0])
         c.commit()
-        return _public_user(row), token
+        return _public_user((row[0], row[1], row[3])), token
     finally:
         c.close()
 
@@ -102,7 +106,7 @@ def get_user_by_token(token):
     c = _db()
     try:
         row = c.execute(
-            "SELECT u.id, u.email FROM sessions s JOIN users u ON u.id = s.user_id "
+            "SELECT u.id, u.email, u.created FROM sessions s JOIN users u ON u.id = s.user_id "
             "WHERE s.token=? AND s.expires > ?",
             (token, int(time.time())),
         ).fetchone()
@@ -194,11 +198,76 @@ def get_user_settings(user_id):
         c.close()
 
 
+USERNAME_RE = re.compile(r"^[a-z0-9_]{3,24}$")
+
 def save_user_settings(user_id, data):
     data = data if isinstance(data, dict) else {}
-    allowed = {k: str(v)[:200] for k, v in data.items() if k in ("language", "whatsapp")}
+    allowed = {}
+    for k, cap in (("language", 20), ("whatsapp", 32), ("displayName", 80),
+                   ("username", 24), ("about", 500), ("customInstructions", 2000),
+                   ("theme", 10), ("avatarColor", 16)):
+        if k in data and isinstance(data[k], str):
+            allowed[k] = data[k][:cap]
+    if allowed.get("theme") not in (None, "system", "light", "dark"):
+        allowed["theme"] = "system"
+    for k in ("notifications", "profileSetupDone"):
+        if k in data:
+            allowed[k] = bool(data[k])
+    if isinstance(data.get("projects"), list):
+        projects = []
+        for p in data["projects"][:50]:
+            if isinstance(p, dict) and p.get("id") and p.get("name"):
+                projects.append({
+                    "id": str(p["id"])[:40], "name": str(p["name"])[:80],
+                    "instructions": str(p.get("instructions") or "")[:2000],
+                    "color": str(p.get("color") or "#0dbd7a")[:16],
+                    "createdAt": p.get("createdAt") if isinstance(p.get("createdAt"), (int, float)) else None,
+                })
+        allowed["projects"] = projects
+    if isinstance(data.get("scheduled"), list):
+        scheduled = []
+        for x in data["scheduled"][:50]:
+            if isinstance(x, dict) and x.get("id") and x.get("prompt") and isinstance(x.get("at"), (int, float)):
+                scheduled.append({
+                    "id": str(x["id"])[:40], "prompt": str(x["prompt"])[:2000],
+                    "at": x["at"], "repeat": x.get("repeat") if x.get("repeat") in ("daily", "weekly") else "none",
+                    "paused": bool(x.get("paused")), "done": bool(x.get("done")),
+                    "lastRun": x.get("lastRun") if isinstance(x.get("lastRun"), (int, float)) else None,
+                })
+        allowed["scheduled"] = scheduled
+    if isinstance(data.get("sidebarPrefs"), dict):
+        prefs = data["sidebarPrefs"]
+        allowed["sidebarPrefs"] = {
+            k: bool(prefs.get(k, True)) for k in ("search", "library", "projects", "pinned", "recents")
+        }
+        allowed["sidebarPrefs"]["density"] = prefs.get("density") if prefs.get("density") in ("comfortable", "compact") else "comfortable"
+    if data.get("showcase") is None:
+        allowed["showcase"] = None
+    elif isinstance(data.get("showcase"), dict):
+        sc = data["showcase"]
+        allowed["showcase"] = {
+            "chatIds": [str(x)[:40] for x in sc.get("chatIds", []) if isinstance(x, (str, int))][:100],
+            "projectIds": [str(x)[:40] for x in sc.get("projectIds", []) if isinstance(x, (str, int))][:100],
+        }
+    username = (allowed.get("username") or "").strip().lower()
+    if username:
+        if not USERNAME_RE.match(username):
+            raise ValueError("Username 3-24 characters ka ho: sirf chhoti abc, numbers aur underscore.")
+        allowed["username"] = username
     c = _db()
     try:
+        if username:
+            rows = c.execute(
+                "SELECT user_id, value FROM user_data WHERE key='settings' AND user_id != ?",
+                (user_id,),
+            ).fetchall()
+            for _uid, value in rows:
+                try:
+                    other = json.loads(value) if value else {}
+                except Exception:
+                    continue
+                if isinstance(other, dict) and str(other.get("username") or "").lower() == username:
+                    raise ValueError("Ye username pehle se liya hua hai — koi aur choose karein.")
         c.execute(
             "INSERT INTO user_data VALUES (?, 'settings', ?) "
             "ON CONFLICT(user_id, key) DO UPDATE SET value=excluded.value",
