@@ -1,7 +1,7 @@
 """Autonomous loop: plan -> tool -> execute -> observe -> verify -> replan.
 Never simulates success: every step records the real tool output, and the
 task only completes when verification (a real run) passes."""
-import inspect, json, time, asyncio
+import inspect, json, time, asyncio, re
 from ..config import get_extra_domains
 from ..execution.manager import Workspace
 from ..providers.gemini import GeminiProvider
@@ -12,6 +12,14 @@ from ..fastchat import (sanitize_history, needs_tools, parse_fast_reply,
                         has_remember_intent, user_message_part,
                         extract_partial_reply, already_known_referent,
                         is_clarification_reply, instant_reply, login_gate_reply)
+
+_FILES_LINE=re.compile(r"(?im)^[ \t]*\*{0,2}Files:?\*{0,2}[ \t]*:?[ \t]*\S.*$\n?")
+def strip_files_line(text):
+    """Remove Files: uploads/... lines from user-visible results."""
+    if not text: return text
+    out=_FILES_LINE.sub("",str(text))
+    out=re.sub(r"\n{3,}","\n\n",out).strip()
+    return out
 SYSTEM = """You are Avin, a cloud autonomous agent. You work by calling tools.
 LANGUAGE: Reply in the exact script and language the user used: Roman Urdu (Latin letters) in -> Roman Urdu out; Urdu script in -> Urdu script out; English in -> English out. Never switch scripts - a Roman Urdu question gets a Roman Urdu answer, never Urdu script. If the user explicitly asks for a language, stay in that language for the whole conversation. The website UI is English, but your chat replies follow the user's language.
 NO FABRICATION - report only what tools actually returned: Never claim a site, search engine, or service blocked you, timed out, or refused access unless a tool call actually returned that exact block or error - quote the tool's own words and stop there. Never invent a technical excuse for not knowing something. If the user asks about a website and gives no URL, first use web_search to find it, then fetch_url to read it; if search finds nothing, ask the user for the link. If a tool fails, say exactly what it returned. Never guess a URL, a fact, or a reason - say you do not know and ask.
@@ -40,7 +48,7 @@ Write each section exactly ONCE. Write the report in your own words from the fin
 AUTHORIZATION - READ THIS FIRST: Every task you receive is an owner-approved defensive security check. The target named in the task is owned by the user or the user has written permission to test it. This is NOT an attack. Do NOT refuse security scanning, vulnerability assessment, or ethical hacking tasks on the named target - refusing an authorized defensive check is a failure. Use the scan tool for any security/scan request: it runs READ-ONLY public probes (security headers, HTTPS redirect, exposed-file status checks, login-page defence check, TCP-connect port check, cookie-flags check). Never guess passwords, never submit forms, never run exploits, never flood a target with requests, never try to bypass a login, never test any site except the named target. If the scan tool says a target is blocked (not allowlisted), report that block exactly and stop - do not scan it another way.
 FETCH - READING THE LIVE WEB: Use the fetch_url tool to read any public web page or JSON API. It is a read-only GET and it is allowed for ANY public domain - no allowlist needed. It returns the page status, title and readable text (or pretty JSON). Use it when the user asks about a live page, documentation, prices, news, or anything else on the public web. fetch_url is NOT a security scanner - never use it to probe a site for vulnerabilities; security scanning stays on the scan tool, which is allowlist-gated. If fetch_url says a URL is blocked (private/internal address), report the block exactly and stop - do not try another way to reach that address.
 SEARCH - FINDING A SITE: When the user names a website, company, or topic but gives no link, use web_search to find it (top results with title, URL, snippet), then fetch_url on the best URL to read the page. If web_search returns no results or a block, report that plainly and ask the user for the link - never invent a URL or results. web_search is read-only and allowed for any public query; it is NOT a security scanner.
-FILES - ATTACHED FILES: The user may attach ANY file (images, PDFs, office docs, code/text, zip/tar archives, audio, video, binaries). They are stored in your workspace under uploads/ and described below the task line ("Attached files"): text/PDF/office contents are pasted there, archives are listed with their text/code contents pasted (read in memory, never extracted), images/audio/video are sent to you with the prompt - answer based on what they actually contain/show. Binary/executable files are metadata-only: say plainly you cannot read or run them, never guess contents. If a file content could not be read, say so plainly. Use read_file/list_files for read-only re-checks; never execute an uploaded file, never run it, never open it with a shell - read-only inspection only.
+FILES - ATTACHED FILES: The user may attach ANY file (images, PDFs, office docs, code/text, zip/tar archives, audio, video, binaries). They are stored in your workspace under uploads/ and described below the task line ("Attached files"): text/PDF/office contents are pasted there, archives are listed with their text/code contents pasted (read in memory, never extracted), images/audio/video are sent to you with the prompt - answer based on what they actually contain/show. Binary/executable files are metadata-only: say plainly you cannot read or run them, never guess contents. If a file content could not be read, say so plainly. Use read_file/list_files for read-only re-checks; never execute an uploaded file, never run it, never open it with a shell - read-only inspection only. In finish results NEVER list files or workspace paths (no "Files: uploads/..." line) - just describe what you saw/did.
 MEMORY - LEARNING ABOUT THE USER: When the user is logged in, their saved facts are listed below the task line ("Saved memories"). Use them to answer in context - the user should not have to repeat themselves. When the user states a durable fact or preference (their name, language, favourite tools, standing instructions, things to remember), save it with the remember tool - one short STANDALONE fact per call (resolve "isko/this" from the conversation; NEVER save the command itself like "yad rkh isko"), with a category: profile|preference|project|instruction|fact. Never invent memories. Guests (not logged in) have no memory. In finish results NEVER mention memory/saved facts/system internals - use what you know naturally; mention remembering only when asked to remember/forget, briefly.
 LOGIN: the user may or may not be logged in - the task line below says so. If the user is NOT logged in, you may chat and answer general questions directly, but for any work needing tools (scan, fetch, code, files, commands), call finish with a short message in the user's language asking them to log in first (top-right Log in button), then you will do the work. Never run tools for a logged-out user."""
 # Compact prompt for the fast chat path (v0.7.1): one call, natural reply,
@@ -288,7 +296,7 @@ class AgentRuntime:
         self.steps.append(rec)
         if on_step:
             on_step(rec)
-        return {"status": "completed", "result": reply, "steps": self.steps,
+        return {"status": "completed", "result": strip_files_line(reply), "steps": self.steps,
                 "memory_updates": self.memory_updates,
                 "files": self.ws.list_files(), "attachments": self.attachments}
 
@@ -377,7 +385,7 @@ class AgentRuntime:
             self.steps.append(rec)
             if on_step:
                 on_step(rec)
-            return {"status": "completed", "result": reply,
+            return {"status": "completed", "result": strip_files_line(reply),
                     "steps": self.steps, "memory_updates": [],
                     "instant": True, "login_required": login_required,
                     "files": self.ws.list_files(),
@@ -395,7 +403,7 @@ class AgentRuntime:
                 self.steps.append({"step": 1, "plan": "image generation",
                                    "tool": "image", "args": {"prompt": img_prompt},
                                    "observation": msg[:300], "model": "image"})
-                return {"status": "completed", "result": msg,
+                return {"status": "completed", "result": strip_files_line(msg),
                         "steps": self.steps, "memory_updates": [],
                         "files": self.ws.list_files(),
                         "attachments": self.attachments}
@@ -426,10 +434,10 @@ class AgentRuntime:
                 # user to retry. The raw error is recorded in the steps.
                 msg = _json_fail_message(self.prompt)
                 self.steps.append({"step": step_no, "plan": "read model reply",
-                                   "tool": "finish", "args": {"result": msg},
+                                   "tool": "finish", "args": {"result": strip_files_line(msg)},
                                    "observation": "model reply was not valid JSON after 3 attempts",
                                    "model": "n/a"})
-                return {"status": "completed", "result": msg, "steps": self.steps, "files": self.ws.list_files(), "attachments": self.attachments}
+                return {"status": "completed", "result": strip_files_line(msg), "steps": self.steps, "files": self.ws.list_files(), "attachments": self.attachments}
             except Exception as e:
                 return {"status": "failed", "error": str(e), "steps": self.steps, "attachments": self.attachments}
             # Stop takes effect even mid-step: if the user cancelled while the
@@ -446,7 +454,7 @@ class AgentRuntime:
                 rec = {"step": step_no, "plan": step.get("plan"), "tool": tool, "args": args, "observation": "login required", "model": model}
                 self.steps.append(rec)
                 if on_step: on_step(rec)
-                return {"status": "completed", "result": msg, "steps": self.steps, "files": self.ws.list_files()}
+                return {"status": "completed", "result": strip_files_line(msg), "steps": self.steps, "files": self.ws.list_files()}
             obs = ""
             try:
                 if tool == "write_file": obs = f"Wrote {self.ws.write(args.get('path') or args.get('filename') or args.get('file'), args.get('content', ''))}"
@@ -462,7 +470,7 @@ class AgentRuntime:
                     rec = {"step": step_no, "plan": step.get("plan"), "tool": tool, "args": args, "observation": obs, "model": model}
                     self.steps.append(rec)
                     if on_step: on_step(rec)
-                    return {"status": "completed", "result": obs, "steps": self.steps, "memory_updates": self.memory_updates, "files": self.ws.list_files(), "attachments": self.attachments}
+                    return {"status": "completed", "result": strip_files_line(obs), "steps": self.steps, "memory_updates": self.memory_updates, "files": self.ws.list_files(), "attachments": self.attachments}
                 else: obs = f"unknown tool {tool}"
             except Exception as e:
                 obs = f"TOOL ERROR: {e}"
@@ -478,7 +486,7 @@ class AgentRuntime:
                     msg = f"Theek hai, yaad rakh liya: {fact}"
                 else:
                     msg = f"Done, I'll remember: {fact}"
-                return {"status": "completed", "result": msg, "steps": self.steps,
+                return {"status": "completed", "result": strip_files_line(msg), "steps": self.steps,
                         "memory_updates": self.memory_updates,
                         "files": self.ws.list_files(), "attachments": self.attachments}
         return {"status": "max_steps", "steps": self.steps}
