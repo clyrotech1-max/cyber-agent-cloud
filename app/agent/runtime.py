@@ -391,7 +391,7 @@ class AgentRuntime:
                 img = await generate_image(self.s.gemini_api_key, img_prompt,
                                            aspect, edit_images=edit)
             except Exception as e:
-                msg = f"Image nahi ban saki: {e}"
+                msg = (f"Image nahi ban saki: {e}" if login_message(self.prompt) == LOGIN_MESSAGES["ur"] else f"Could not create the image: {e}")
                 self.steps.append({"step": 1, "plan": "image generation",
                                    "tool": "image", "args": {"prompt": img_prompt},
                                    "observation": msg[:300], "model": "image"})
