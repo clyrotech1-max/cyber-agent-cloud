@@ -8,7 +8,7 @@ from .agent.runtime import AgentRuntime
 from .scan import run_full_scan, build_report
 from . import auth as authmod
 from .fastchat import needs_tools, instant_reply, login_gate_reply
-app = FastAPI(title="Avin Cloud", version="0.7.16")
+app = FastAPI(title="Avin Cloud", version="0.7.17")
 # --- security headers (P0): added to EVERY response by middleware below.
 # HSTS has no preload (Render is the only ingress; preloading a free-tier
 # custom domain is out of scope). CSP is Report-Only first: Next.js static
@@ -291,8 +291,8 @@ def _task_rate_check(ip, daily_limit=None):
 @app.get("/health")
 def health():
     from .db import backend_name
-    return {"ok": True, "service": "cybnet-ai-cloud", "version": "0.7.16", "gemini_configured": bool(settings.gemini_api_key), "allowed_domains": settings.allowed_domains, "db": backend_name()}
-# --- billing / pricing (v0.7.16): plans + limits; checkout not connected
+    return {"ok": True, "service": "cybnet-ai-cloud", "version": "0.7.17", "gemini_configured": bool(settings.gemini_api_key), "allowed_domains": settings.allowed_domains, "db": backend_name()}
+# --- billing / pricing (v0.7.17): plans + limits; checkout not connected
 # yet, upgrade = honest waitlist, never a fake payment success. ---
 from . import billing as billingmod
 @app.get("/billing/plans")
@@ -426,7 +426,7 @@ async def create_task(request: Request):
         c.commit(); c.close()
         return {"task_id": tid, "status": "completed", "result": out,
                 "files": []}
-    # Plan limits (v0.7.16): logged-in users get their plan's daily
+    # Plan limits (v0.7.17): logged-in users get their plan's daily
     # task/image allowance; friendly upgrade message when hit.
     is_image = False
     try:
