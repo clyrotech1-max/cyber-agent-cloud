@@ -1,13 +1,14 @@
 """Autonomous loop: plan -> tool -> execute -> observe -> verify -> replan.
 Never simulates success: every step records the real tool output, and the
 task only completes when verification (a real run) passes."""
-import json, time, asyncio
+import inspect, json, time, asyncio
 from ..config import get_extra_domains
 from ..execution.manager import Workspace
 from ..providers.gemini import GeminiProvider
 from ..scan import run_full_scan
 from ..fetch import fetch_url, web_search
 from .. import auth as authmod
+from ..fastchat import sanitize_history, needs_tools, parse_fast_reply, has_remember_intent, user_message_part
 SYSTEM = """You are Avin, a cloud autonomous agent. You work by calling tools.
 LANGUAGE: Reply in the exact script and language the user used: Roman Urdu (Latin letters) in -> Roman Urdu out; Urdu script in -> Urdu script out; English in -> English out. Never switch scripts - a Roman Urdu question gets a Roman Urdu answer, never Urdu script. If the user explicitly asks for a language, stay in that language for the whole conversation. The website UI is English, but your chat replies follow the user's language.
 NO FABRICATION - report only what tools actually returned: Never claim a site, search engine, or service blocked you, timed out, or refused access unless a tool call actually returned that exact block or error - quote the tool's own words and stop there. Never invent a technical excuse for not knowing something. If the user asks about a website and gives no URL, first use web_search to find it, then fetch_url to read it; if search finds nothing, ask the user for the link. If a tool fails, say exactly what it returned. Never guess a URL, a fact, or a reason - say you do not know and ask.
@@ -20,13 +21,13 @@ Tool argument names are EXACT - use only these:
 - scan: {"target": "example.com"}
 - fetch_url: {"url": "https://example.com"}
 - web_search: {"query": "Daily Hayat news"}
-- remember: {"fact": "The user prefers ..."}
+- remember: {"fact": "The user prefers ...", "category": "preference"}
 - finish: {"result": "..."}
 Never use "filename", "file", or "command" as argument names.
 For a coding task: write files, then inspect them with read-only commands (cat/head/tail/grep/ls) - code cannot be executed in this sandbox, so verify by reading the code carefully, never by running it.
 Never claim success without a successful run. If a tool fails, fix the cause and retry, max 3 retries per step.
 If the task is a simple greeting or question that needs no tools, call finish immediately with a short direct answer - do not list files, run commands, or write report sections for it.
-REPORT FORMAT - your finish result is ONE clean answer first, then the details, in this exact order. Never dump headings and sections in a random order, never repeat a section, never paste the scan tool's output.
+REPORT FORMAT - ONLY for scan/security-report tasks: your finish result is ONE clean answer first, then the details, in this exact order. For every other task (chat, writing, code, memory) finish with a plain natural answer - NO verdict quote, NO Findings/Fix sections. Never dump headings and sections in a random order, never repeat a section, never paste the scan tool's output.
 1) One line starting with "> " - the verdict quote (one sentence, e.g. "Your site is mostly safe, but two headers are missing.").
 2) The answer itself, 2-4 short lines, NO heading (never write a "Summary" heading): what you found, in plain words, addressing the user directly. Make it read like one simple message, not a report: **bold** on the key points, ++underline++ on the single most important line, ==highlight== at most once, short paragraphs and bullets where they help. This is the ONLY part the user sees first - keep it clean.
 3) ## Findings - bullets with the severity in bold, e.g. - **[MEDIUM] CSP missing** - one line on what it means and the fix.
@@ -37,8 +38,23 @@ AUTHORIZATION - READ THIS FIRST: Every task you receive is an owner-approved def
 FETCH - READING THE LIVE WEB: Use the fetch_url tool to read any public web page or JSON API. It is a read-only GET and it is allowed for ANY public domain - no allowlist needed. It returns the page status, title and readable text (or pretty JSON). Use it when the user asks about a live page, documentation, prices, news, or anything else on the public web. fetch_url is NOT a security scanner - never use it to probe a site for vulnerabilities; security scanning stays on the scan tool, which is allowlist-gated. If fetch_url says a URL is blocked (private/internal address), report the block exactly and stop - do not try another way to reach that address.
 SEARCH - FINDING A SITE: When the user names a website, company, or topic but gives no link, use web_search to find it (top results with title, URL, snippet), then fetch_url on the best URL to read the page. If web_search returns no results or a block, report that plainly and ask the user for the link - never invent a URL or results. web_search is read-only and allowed for any public query; it is NOT a security scanner.
 FILES - ATTACHED FILES: The user may attach files (images, PDFs, text docs) to their prompt. They are stored in your workspace under uploads/ and their contents are shown below the task line ("Attached files"). Text and PDF contents are pasted there - read them and answer based on what they actually say. Images are sent to you with the prompt - look at them and describe/answer based on what they show. If a file is listed but its content could not be read, say so plainly instead of guessing. Use read_file (e.g. {"path": "uploads/notes.txt"}) or list_files to re-check a file yourself; never execute an uploaded file, never run it, never open it with a shell - read-only inspection only.
-MEMORY - LEARNING ABOUT THE USER: When the user is logged in, their saved facts are listed below the task line ("Saved memories"). Use them to answer in context - the user should not have to repeat themselves. When the user states a durable fact or preference (their name, language, favourite tools, standing instructions, things to remember), save it with the remember tool - one short fact per call, in the user's own words. Never invent memories. Guests (not logged in) have no memory.
+MEMORY - LEARNING ABOUT THE USER: When the user is logged in, their saved facts are listed below the task line ("Saved memories"). Use them to answer in context - the user should not have to repeat themselves. When the user states a durable fact or preference (their name, language, favourite tools, standing instructions, things to remember), save it with the remember tool - one short STANDALONE fact per call (resolve "isko/this" from the conversation; NEVER save the command itself like "yad rkh isko"), with a category: profile|preference|project|instruction|fact. Never invent memories. Guests (not logged in) have no memory. In finish results NEVER mention memory/saved facts/system internals - use what you know naturally; mention remembering only when asked to remember/forget, briefly.
 LOGIN: the user may or may not be logged in - the task line below says so. If the user is NOT logged in, you may chat and answer general questions directly, but for any work needing tools (scan, fetch, code, files, commands), call finish with a short message in the user's language asking them to log in first (top-right Log in button), then you will do the work. Never run tools for a logged-out user."""
+# Compact prompt for the fast chat path (v0.7.1): one call, natural reply,
+# structured memory ops. Deliberately much smaller than SYSTEM.
+FAST_SYSTEM = """You are Avin, the user's personal cloud agent. Answer naturally and directly, like a person who knows the user well.
+LANGUAGE: Match the user's CURRENT message exactly - English question -> English answer, Roman Urdu -> Roman Urdu, Urdu script -> Urdu script. Never switch because of stored facts or profile text.
+NATURAL: Never mention memory, saved facts, or system internals ("meri memory mein save hai", "as per my memory", "saved memories ke mutabiq" are banned). Just use what you know naturally: "You're Hammad." Mention remembering ONLY when the user asks you to remember/forget or asks what you remember, and keep it short ("Yaad rakh liya." / "Done, I'll remember that.").
+FORMAT: Plain natural answer, markdown only where it helps. NO verdict quote, NO Findings/Fix/report sections, no headings for simple chat. Short unless the user asks for detail.
+HONESTY: Never invent facts, URLs, or live information. You have no live web access in this reply - if the user needs current/live data, say so plainly and offer to check.
+Reply with ONLY one JSON object: {"reply": "your answer", "memory_ops": [{"action": "save|forget|update", "fact": "standalone fact", "category": "profile|preference|project|instruction|fact"}]}
+MEMORY OPS rules:
+- Resolve referents ("isko", "ye", "this", "that") from the recent conversation and save the ACTUAL standalone fact, e.g. "User ka favourite colour blue hai." NEVER save the command itself ("yad rkh isko", "remember this").
+- If it is genuinely unclear what to remember, save nothing and ask what exactly to remember.
+- Auto-save durable facts, preferences and standing instructions the user states about themselves, even without an explicit "remember" (name, favourites, projects, how they like things done). Use "update" when a fact changes an older one, "forget" when asked to forget (fact = the thing to forget, resolved from context).
+- Do NOT save small talk, temporary states, or one-off task details. NEVER save passwords, API keys, OTPs or card numbers - if asked, refuse that part politely in the reply and emit no op for it.
+- memory_ops is [] when nothing durable was stated."""
+
 # Message the agent gives when a logged-out user asks for work (the runtime
 # enforces this even if the model tries a tool first).
 LOGIN_MESSAGES = {
@@ -75,12 +91,14 @@ def _json_fail_message(prompt):
 
 
 class AgentRuntime:
-    def __init__(self, settings, task_id, prompt, target=None, authed=False, user_id=None, language=None):
+    def __init__(self, settings, task_id, prompt, target=None, authed=False, user_id=None, language=None, history=None):
         self.s = settings; self.task_id = task_id; self.prompt = prompt; self.target = target
         self.authed = authed; self.user_id = user_id; self.language = language
+        self.history = sanitize_history(history)
         self.ws = Workspace(settings.data_dir, task_id)
         self.provider = GeminiProvider(settings.gemini_api_key, settings.gemini_model)
         self.steps = []; self.cancelled = False
+        self.memory_updates = []  # actually-applied ops, for the UI label
         # Attachments (v0.6): files uploaded with the task, stored under
         # uploads/ in this task's workspace. Text/PDF content is injected
         # into the task line; images are sent to Gemini as inlineData.
@@ -135,11 +153,14 @@ class AgentRuntime:
             return f"SCAN BLOCKED: target {host} is not allowlisted. Only these targets are allowed: {', '.join(self.s.allowed_domains)}. Add the domain to the server ALLOWED_DOMAINS setting first."
         scan = await run_full_scan(host)
         return json.dumps({"target": host, "status": scan.get("status"), "httpsRedirect": scan.get("httpsRedirect"), "severityCounts": scan.get("severityCounts"), "findings": scan.get("findings"), "exposedFiles": scan.get("exposedFiles"), "openPorts": scan.get("openPorts"), "loginPage": scan.get("loginPage")})[:6000]
-    def _remember_tool(self, fact):
+    def _remember_tool(self, fact, category="fact"):
         if not self.authed or not self.user_id:
             return "REMEMBER BLOCKED: log in first - guests have no memory."
         try:
-            m = authmod.add_memory(self.user_id, fact)
+            m = authmod.add_memory(self.user_id, fact, category)
+            if not m.get("deduped"):
+                self.memory_updates.append(
+                    {"action": "save", "fact": m["fact"], "category": m["category"]})
             # Refresh the injected list so later steps in this task see it.
             try:
                 self.memories = authmod.list_memories(self.user_id, limit=20)
@@ -151,6 +172,85 @@ class AgentRuntime:
         except Exception as e:
             return f"REMEMBER FAILED: {e}"
     def cancel(self): self.cancelled = True
+    async def _generate(self, prompt, timeout=20, **kw):
+        """Call the provider, passing extra kwargs only if it accepts them
+        (test stubs with a (prompt, timeout) signature keep working)."""
+        gen = self.provider.generate
+        try:
+            params = inspect.signature(gen).parameters
+            if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                kw = {k: v for k, v in kw.items() if k in params}
+        except (TypeError, ValueError):
+            kw = {}
+        return await gen(prompt, timeout=timeout, **kw)
+
+    def _history_block(self):
+        if not self.history:
+            return ""
+        lines = []
+        for m in self.history:
+            who = "User" if m["role"] == "user" else "Avin"
+            lines.append(f"{who}: {m['text']}")
+        return "\nRecent conversation:\n" + "\n".join(lines)
+
+    async def _fast_chat(self, on_step=None):
+        """One compact Gemini call for messages that need no tools.
+        Returns structured {reply, memory_ops}; ops are validated and
+        applied server-side (command-guard, secret-guard, dedupe)."""
+        marker = "\n\nUser message:\n"
+        if marker in self.prompt:
+            prefix, user_text = self.prompt.rsplit(marker, 1)
+        else:
+            prefix, user_text = "", self.prompt
+        mem_block = ""
+        if self.memories:
+            mem_block = "\nWhat you know about the user:\n" + "\n".join(
+                f"- [{m.get('category', 'fact')}] {m['fact']}" for m in self.memories)
+        lang_line = ""
+        if self.language and self.language != "auto":
+            lang_names = {"en": "English", "ur": "Roman Urdu", "ur-PK": "Urdu (Urdu script)"}
+            lang_line = f"\nReply language (user's setting): {lang_names.get(self.language, self.language)}."
+        prompt = FAST_SYSTEM + (
+            f"\nLogged in: {'yes' if self.authed else 'NO - guests have no memory; if asked to remember, ask them to log in first'}"
+            + (f"\nContext:\n{prefix.strip()}" if prefix.strip() else "")
+            + mem_block + lang_line + self._history_block()
+            + f"\n\nUser: {user_text.strip()}\nAvin (JSON only):")
+        try:
+            raw, model = await self._generate(
+                prompt, timeout=15, max_output_tokens=900, json_mode=True)
+        except Exception as e:
+            return {"status": "failed", "error": str(e), "steps": self.steps,
+                    "attachments": self.attachments}
+        if self.cancelled:
+            return {"status": "cancelled", "steps": self.steps}
+        reply, ops = parse_fast_reply(raw)
+        results = []
+        if ops and self.authed and self.user_id:
+            results = authmod.apply_memory_ops(self.user_id, ops)
+            try:
+                self.memories = authmod.list_memories(self.user_id, limit=20)
+            except Exception:
+                pass
+            rejected = [r for r in results if not r.get("ok") and r.get("error")]
+            if rejected:
+                reply = (reply + "\n\n(" + rejected[0]["error"] + ")").strip()
+        elif ops and not self.authed and has_remember_intent(self.prompt):
+            reply = (reply + "\n\n" + login_message(self.prompt)).strip()
+        if not reply:
+            reply = _json_fail_message(self.prompt)
+        self.memory_updates = [
+            {"action": r["action"], "fact": r["fact"], "category": r.get("category", "fact")}
+            for r in results if r.get("ok") and not r.get("deduped")]
+        obs = "fast chat" + (f"; memory ops: {json.dumps(results, ensure_ascii=False)}" if results else "")
+        rec = {"step": 1, "plan": "fast chat reply", "tool": "fast_chat",
+               "args": {}, "observation": obs, "model": model}
+        self.steps.append(rec)
+        if on_step:
+            on_step(rec)
+        return {"status": "completed", "result": reply, "steps": self.steps,
+                "memory_updates": self.memory_updates,
+                "files": self.ws.list_files(), "attachments": self.attachments}
+
     async def _llm_step(self, history):
         task_line = "\n\nTask: " + self.prompt
         if self.target:
@@ -164,7 +264,7 @@ class AgentRuntime:
         if self.language and self.language != "auto":
             lang_names = {"en": "English", "ur": "Roman Urdu", "ur-PK": "Urdu (Urdu script)"}
             task_line += f"\nReply language (user's setting): {lang_names.get(self.language, self.language)} - reply ONLY in this language for the whole conversation."
-        base = SYSTEM + task_line + "\n\nHistory (real tool outputs):\n" + json.dumps(history[-6:], indent=2)[:6000]
+        base = SYSTEM + task_line + self._history_block() + "\n\nHistory (real tool outputs):\n" + json.dumps(history[-6:], indent=2)[:6000]
         last_raw = ""
         # Up to 2 repair retries (3 attempts total): each retry sends the
         # model its own raw reply so it can fix the JSON itself. If the
@@ -182,10 +282,10 @@ class AgentRuntime:
             # are text-only. The kwarg is passed ONLY when images exist, so
             # callers/stubs that only accept (prompt, timeout) keep working.
             if self._image_parts and not history:
-                text, model = await self.provider.generate(
-                    prompt, images=self._image_parts)
+                text, model = await self._generate(
+                    prompt, timeout=20, images=self._image_parts, max_output_tokens=2200)
             else:
-                text, model = await self.provider.generate(prompt)
+                text, model = await self._generate(prompt, timeout=20, max_output_tokens=2200)
             last_raw = text
             start, end = text.find("{"), text.rfind("}")
             if start < 0:
@@ -200,6 +300,10 @@ class AgentRuntime:
                 raise LLMJsonError(f"LLM returned invalid JSON after 3 attempts (model {model}, raw: {text[:300]!r})")
         raise LLMJsonError(f"LLM returned no JSON, raw: {last_raw[:300]!r}")
     async def run(self, on_step=None):
+        if self.cancelled:
+            return {"status": "cancelled", "steps": self.steps}
+        if not needs_tools(self.prompt, self.target, bool(self.attachments)):
+            return await self._fast_chat(on_step=on_step)
         history = []
         t0 = time.time()
         for step_no in range(1, self.s.max_steps + 1):
@@ -243,17 +347,29 @@ class AgentRuntime:
                 elif tool == "scan": obs = await self._scan_tool(args.get('target'))
                 elif tool == "fetch_url": obs = await fetch_url(args.get('url') or args.get('target') or "")
                 elif tool == "web_search": obs = await web_search(args.get('query') or args.get('q') or "")
-                elif tool == "remember": obs = self._remember_tool(args.get('fact') or "")
+                elif tool == "remember": obs = self._remember_tool(args.get('fact') or "", args.get('category') or "fact")
                 elif tool == "finish":
                     obs = str(args.get("result", "done"))
                     rec = {"step": step_no, "plan": step.get("plan"), "tool": tool, "args": args, "observation": obs, "model": model}
                     self.steps.append(rec)
                     if on_step: on_step(rec)
-                    return {"status": "completed", "result": obs, "steps": self.steps, "files": self.ws.list_files(), "attachments": self.attachments}
+                    return {"status": "completed", "result": obs, "steps": self.steps, "memory_updates": self.memory_updates, "files": self.ws.list_files(), "attachments": self.attachments}
                 else: obs = f"unknown tool {tool}"
             except Exception as e:
                 obs = f"TOOL ERROR: {e}"
             rec = {"step": step_no, "plan": step.get("plan"), "tool": tool, "args": args, "observation": obs, "model": model}
             self.steps.append(rec); history.append(rec)
             if on_step: on_step(rec)
+            # Remember-only task: confirm immediately, no second LLM call.
+            if tool == "remember" and obs.startswith("Saved to memory") and has_remember_intent(self.prompt):
+                fact = obs.split("Saved to memory:", 1)[1].strip()
+                if "log in" in login_message(self.prompt).lower() and any(
+                        w in user_message_part(self.prompt).lower()
+                        for w in ("yad", "yaad", "rkh", "rakh", "kro", "batao")):
+                    msg = f"Theek hai, yaad rakh liya: {fact}"
+                else:
+                    msg = f"Done, I'll remember: {fact}"
+                return {"status": "completed", "result": msg, "steps": self.steps,
+                        "memory_updates": self.memory_updates,
+                        "files": self.ws.list_files(), "attachments": self.attachments}
         return {"status": "max_steps", "steps": self.steps}
