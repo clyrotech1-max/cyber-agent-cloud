@@ -1,4 +1,4 @@
-"""Image generation (v0.7.8): Gemini image models first (existing server
+"""Image generation (v0.7.10): prompt enrichment via Gemini text, then Gemini image models first (existing server
 key), then free Pollinations (retries on its shared-IP rate limit), then
 anonymous AI Horde. Honest failure - never a fake image. Free-tier Gemini
 image quota may be 0 / billing-gated and Pollinations rate-limits shared
@@ -16,8 +16,9 @@ from datetime import datetime, timezone
 
 import httpx
 
-GEMINI_IMAGE_MODELS = ["gemini-3.1-flash-lite-image", "gemini-3.1-flash-image"]
-ASPECTS = {"1:1": (1024, 1024), "16:9": (1280, 720), "9:16": (720, 1280)}
+GEMINI_IMAGE_MODELS = ["gemini-nano-banana-3", "gemini-3.1-flash-lite-image"]  # paid-tier only; free quota is 0, chain falls through
+ASPECTS = {"1:1": (1024, 1024), "16:9": (1344, 768), "9:16": (768, 1344)}
+NEGATIVE_PROMPT = "blurry, low quality, distorted, deformed hands, extra fingers, watermark, text, logo, random person, unrelated subject"
 # AI Horde anonymous workers are happier at <=768px on the long side.
 HORDE_ASPECTS = {"1:1": (768, 768), "16:9": (768, 432), "9:16": (432, 768)}
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
@@ -76,7 +77,7 @@ def _downscale_data_url(data):
     try:
         from PIL import Image
         im = Image.open(io.BytesIO(data)).convert("RGB")
-        im.thumbnail((1024, 1024))
+        im.thumbnail((1280, 1280))
         for q in (84, 74, 64, 54):
             buf = io.BytesIO()
             im.save(buf, "JPEG", quality=q)
@@ -89,6 +90,34 @@ def _downscale_data_url(data):
         raise RuntimeError("generated image too large to store")
     mime = "image/png" if data[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
     return f"data:{mime};base64," + base64.b64encode(data).decode()
+
+
+
+async def _enrich_prompt(api_key, prompt, aspect):
+    """Expand vague prompts into a detailed visual brief via Gemini text.
+    Falls back to a heuristic brief. Never invents a person/subject the
+    user did not ask for (the 'image of pakistan' -> random girl bug)."""
+    brief = (
+        "Rewrite this image request as ONE detailed image-generation prompt "
+        "(60-110 words, English, output only the prompt). Keep the user's exact "
+        "subject and intent; add composition, setting, lighting, colours, style "
+        "and quality details. If the subject is a country/place, show its iconic "
+        "landmarks, landscape and flag colours, NOT a random person. Do not add "
+        "people, text, logos or watermarks unless the user asked for them. "
+        f"Aspect ratio {aspect}. Request: {prompt}")
+    if api_key:
+        try:
+            from .providers.gemini import GeminiProvider
+            text, _ = await GeminiProvider(api_key).generate(
+                brief, timeout=15, max_output_tokens=300)
+            text = " ".join(str(text).strip().strip('"').split())
+            if 40 <= len(text) <= 1200:
+                return text, True
+        except Exception:
+            pass
+    return (f"{prompt}, highly detailed, sharp focus, rich colours, "
+            "professional composition, cinematic lighting, ultra detailed, "
+            "no random people, no text, no watermark"), False
 
 
 async def _gemini_image(api_key, prompt, aspect, edit_images=None, timeout=60):
@@ -154,7 +183,7 @@ def _retry_after_seconds(resp, default=47):
     return int(m.group(1)) if m else default
 
 
-async def _pollinations_image(prompt, aspect, seed=None, timeout=75):
+async def _pollinations_image(prompt, aspect, seed=None, timeout=75, enhance=False):
     w, h = ASPECTS.get(aspect, ASPECTS["1:1"])
     base_seed = seed if seed is not None else random.randint(1, 999999)
     waited = 0.0
@@ -163,8 +192,14 @@ async def _pollinations_image(prompt, aspect, seed=None, timeout=75):
         for attempt in range(POLLINATIONS_RETRIES + 1):
             # Vary the seed per attempt: a fresh seed can dodge a cached
             # rate-limit response for the exact same URL.
-            url = (f"https://image.pollinations.ai/prompt/{urllib.parse.quote(prompt)}"
-                   f"?width={w}&height={h}&seed={base_seed + attempt}&nologo=true")
+            params = urllib.parse.urlencode({
+                "model": "flux", "width": w, "height": h,
+                "seed": base_seed + attempt, "nologo": "true",
+                "private": "true", "safe": "true",
+                "enhance": "true" if enhance else "false",
+                "negative_prompt": NEGATIVE_PROMPT})
+            url = (f"https://image.pollinations.ai/prompt/"
+                   f"{urllib.parse.quote(prompt)}?{params}")
             try:
                 r = await client.get(url, timeout=timeout)
             except Exception:
@@ -176,7 +211,7 @@ async def _pollinations_image(prompt, aspect, seed=None, timeout=75):
             last_status = r.status_code
             data = r.content or b""
             if r.status_code == 200:
-                return _validate_image(data, "Pollinations"), "Pollinations (free)"
+                return _validate_image(data, "Pollinations"), "Pollinations FLUX (free)"
             # 402/429 = shared-IP free limit; 5xx = transient. Retry those.
             if r.status_code not in (402, 429, 500, 502, 503, 504):
                 break
@@ -195,10 +230,10 @@ async def _horde_image(prompt, aspect, timeout=30,
     """AI Horde anonymous generation. Slow but genuinely free; last resort."""
     w, h = HORDE_ASPECTS.get(aspect, HORDE_ASPECTS["1:1"])
     headers = {"apikey": "0000000000",
-               "Client-Agent": "Avin:0.7.8:avin",
+               "Client-Agent": "Avin:0.7.10:avin",
                "Content-Type": "application/json"}
-    payload = {"prompt": prompt,
-               "params": {"width": w, "height": h, "steps": 20, "n": 1},
+    payload = {"prompt": prompt + " ### " + NEGATIVE_PROMPT,
+               "params": {"width": w, "height": h, "steps": 25, "n": 1, "cfg_scale": 7},
                "nsfw": False, "censor_nsfw": True,
                "trusted_workers": False, "slow_workers": True}
     deadline = time.monotonic() + max_wait
@@ -252,8 +287,9 @@ async def generate_image(api_key, prompt, aspect="1:1", edit_images=None):
     Gemini; fallbacks cannot edit, said honestly. User-facing errors stay
     friendly Roman Urdu - raw provider/HTTP detail stays in server logs."""
     aspect = aspect if aspect in ASPECTS else "1:1"
+    rich, enriched = (prompt, True) if edit_images else await _enrich_prompt(api_key, prompt, aspect)
     try:
-        data, provider = await _gemini_image(api_key, prompt, aspect, edit_images)
+        data, provider = await _gemini_image(api_key, rich, aspect, edit_images)
     except Exception:
         if edit_images:
             raise RuntimeError(
@@ -261,10 +297,10 @@ async def generate_image(api_key, prompt, aspect="1:1", edit_images=None):
                 "wo is waqt available nahi. Nayi image banana phir bhi chalega, "
                 "bas 'image banao: ...' likh do.")
         try:
-            data, provider = await _pollinations_image(prompt, aspect)
+            data, provider = await _pollinations_image(rich, aspect, enhance=not enriched)
         except Exception:
             try:
-                data, provider = await _horde_image(prompt, aspect)
+                data, provider = await _horde_image(rich, aspect)
             except Exception:
                 raise RuntimeError(
                     "teeno free image services is waqt busy hain, is liye image "
