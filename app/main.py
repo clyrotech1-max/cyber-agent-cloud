@@ -8,7 +8,7 @@ from .agent.runtime import AgentRuntime
 from .scan import run_full_scan, build_report
 from . import auth as authmod
 from .fastchat import needs_tools, instant_reply, login_gate_reply
-app = FastAPI(title="Avin Cloud", version="0.7.18")
+app = FastAPI(title="Avin Cloud", version="0.7.20")
 # --- security headers (P0): added to EVERY response by middleware below.
 # HSTS has no preload (Render is the only ingress; preloading a free-tier
 # custom domain is out of scope). CSP is Report-Only first: Next.js static
@@ -291,7 +291,7 @@ def _task_rate_check(ip, daily_limit=None):
 @app.get("/health")
 def health():
     from .db import backend_name
-    return {"ok": True, "service": "cybnet-ai-cloud", "version": "0.7.18", "gemini_configured": bool(settings.gemini_api_key), "allowed_domains": settings.allowed_domains, "db": backend_name()}
+    return {"ok": True, "service": "cybnet-ai-cloud", "version": "0.7.20", "gemini_configured": bool(settings.gemini_api_key), "allowed_domains": settings.allowed_domains, "db": backend_name()}
 # --- billing / pricing (v0.7.18): plans + limits; checkout not connected
 # yet, upgrade = honest waitlist, never a fake payment success. ---
 from . import billing as billingmod
@@ -531,7 +531,8 @@ async def ws_task(ws: WebSocket, tid: str):
 from fastapi.responses import FileResponse
 @app.get("/login")
 @app.get("/signup")
-def auth_pages():
+@app.get("/chat/{chat_id}")
+def auth_pages(chat_id: str = ""):
     index = os.path.join(os.path.dirname(__file__), "..", "static", "index.html")
     if os.path.isfile(index):
         return FileResponse(index)
