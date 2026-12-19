@@ -8,7 +8,7 @@ from .agent.runtime import AgentRuntime
 from .scan import run_full_scan, build_report
 from . import auth as authmod
 from .fastchat import needs_tools, instant_reply, login_gate_reply
-app = FastAPI(title="Avin Cloud", version="0.7.25")
+app = FastAPI(title="Avin Cloud", version="0.7.26")
 # --- security headers (P0): added to EVERY response by middleware below.
 # HSTS has no preload (Render is the only ingress; preloading a free-tier
 # custom domain is out of scope). CSP is Report-Only first: Next.js static
@@ -23,7 +23,7 @@ SECURITY_HEADERS = {
 }
 # API paths get Cache-Control: no-store (never cache auth/task/scan data).
 # Static frontend files are served from "/" and are NOT in this list.
-_API_PREFIXES = ("/tasks", "/auth", "/user", "/scan", "/allowed-domains", "/health", "/billing", "/files", "/scheduled", "/notifications")
+_API_PREFIXES = ("/tasks", "/auth", "/user", "/scan", "/allowed-domains", "/health", "/billing", "/files", "/scheduled", "/notifications", "/browser")
 @app.middleware("http")
 async def _security_headers(request: Request, call_next):
     response = await call_next(request)
@@ -291,7 +291,7 @@ def _task_rate_check(ip, daily_limit=None):
 @app.get("/health")
 def health():
     from .db import backend_name
-    return {"ok": True, "service": "cybnet-ai-cloud", "version": "0.7.25", "gemini_configured": bool(settings.gemini_api_key), "allowed_domains": settings.allowed_domains, "db": backend_name()}
+    return {"ok": True, "service": "cybnet-ai-cloud", "version": "0.7.26", "gemini_configured": bool(settings.gemini_api_key), "allowed_domains": settings.allowed_domains, "db": backend_name()}
 # --- billing / pricing (v0.7.18): plans + limits; checkout not connected
 # yet, upgrade = honest waitlist, never a fake payment success. ---
 from . import billing as billingmod
@@ -503,18 +503,21 @@ def get_task(tid: str):
     phase = ""
     activity = None
     live_steps = []
+    browser_state = None
     if row[2] == "running":
         rt = runtimes.get(tid)
         if rt is not None:
             partial = getattr(rt, "partial_text", "") or ""
             phase = getattr(rt, "phase", "") or ""
             activity = getattr(rt, "activity", None)
+            browser_state = getattr(rt, "browser_state", None)
             live_steps = [{"step": x.get("step"), "plan": x.get("plan"),
                            "tool": x.get("tool"),
                            "observation": str(x.get("observation") or "")[:300]}
                           for x in getattr(rt, "steps", [])]
     return {"task_id": row[0], "prompt": row[1], "status": row[2],
             "partial": partial, "phase": phase, "activity": activity,
+            "browser": browser_state,
             "steps": live_steps,
             "result": json.loads(row[3]) if row[3] else None}
 @app.post("/tasks/{tid}/cancel")
@@ -561,7 +564,7 @@ async def _execute_scheduled(item):
             "messages": [
                 {"role": "user", "text": item["prompt"]},
                 {"role": "assistant", "text": text,
-                 "generatedFiles": rt.public_generated(),
+                 "generatedFiles": rt.public_generated(), "browser": rt.browser_state,
                  "memoryUpdates": out.get("memory_updates") or []}],
             "createdAt": now, "updatedAt": now, "pinned": False,
             "archived": False, "projectId": None}
@@ -659,6 +662,34 @@ def notifications_read(body: NotifReadIn, request: Request):
     schedmod.mark_notifications_read(u["id"], body.ids or None)
     items, unread = schedmod.list_notifications(u["id"])
     return {"ok": True, "notifications": items, "unread": unread}
+
+
+# --- Avin browser takeover (v0.7.26): authenticated, SSRF-safe ---
+class BrowserIn(BaseModel):
+    url: str = ""
+    action: str = ""
+    method: str = "get"
+    fields: dict = {}
+@app.post("/browser/open")
+async def browser_open_ep(body: BrowserIn, request: Request):
+    u = _current_user(request)
+    if not u:
+        return JSONResponse({"error": "Not logged in."}, status_code=401)
+    from .browser import browser_open
+    snap = await browser_open(body.url)
+    if snap.get("error"):
+        return JSONResponse({"ok": False, "error": snap["error"], "url": snap.get("url", body.url)}, status_code=400)
+    return {"ok": True, "browser": snap}
+@app.post("/browser/submit")
+async def browser_submit_ep(body: BrowserIn, request: Request):
+    u = _current_user(request)
+    if not u:
+        return JSONResponse({"error": "Not logged in."}, status_code=401)
+    from .browser import browser_submit
+    snap = await browser_submit(body.action or body.url, body.method, body.fields)
+    if snap.get("error"):
+        return JSONResponse({"ok": False, "error": snap["error"], "url": snap.get("url", body.action)}, status_code=400)
+    return {"ok": True, "browser": snap}
 
 # --- generated file downloads (v0.7.24 file factory): owner-only ---
 from fastapi.responses import Response as _Response
