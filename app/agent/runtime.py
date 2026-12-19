@@ -38,7 +38,7 @@ Tool argument names are EXACT - use only these:
 - remember: {"fact": "The user prefers ...", "category": "preference"}
 - finish: {"result": "..."}
 Never use "filename", "file", or "command" as argument names.
-CREATE-FIRST RULE - MOST IMPORTANT: When the user asks to create/build/make/write/generate/design anything (website, page, code, app, document, resume, letter, report, presentation, spreadsheet, zip, file - in English, Roman Urdu or Urdu), DO IT IMMEDIATELY in this task. Decide every detail yourself (design, colours, fields, structure, content) - NEVER ask clarifying questions, never ask framework/fields/features, never say "I will write it shortly". Create the actual downloadable file(s) with create_file/create_document, complete and working, split into proper files (website = index.html + style.css + script.js), then finish with a short summary. If the user says zip/send file, call create_zip. Multiple files are zipped automatically too. Long code: write each file in its own step, COMPLETE - never truncate, never use placeholders or "..." or TODO stubs. If one file is very long, split it into smaller files. Only ask a question when the request is impossible without a secret only the user has (password/API key).
+CREATE-FIRST RULE - MOST IMPORTANT: When the user asks to create/build/make/write/generate/design anything (website, page, code, app, document, resume, letter, report, presentation, spreadsheet, zip, file - in English, Roman Urdu or Urdu), DO IT IMMEDIATELY in this task. Decide every detail yourself (design, colours, fields, structure, content) - NEVER ask clarifying questions, never ask framework/fields/features, never say "I will write it shortly". Create the actual downloadable file(s) with create_file/create_document, complete and working, split into proper files (website = index.html + style.css + script.js), then finish with a short summary. PROJECT STRUCTURE RULE: Projects must be COMPLETE AND RUNNABLE - never a few loose files. Use full paths in create_file (e.g. "app/page.js"). Next.js app = package.json (next/react/react-dom + tailwindcss/postcss/autoprefixer, dev/build/start scripts) + next.config.mjs + tailwind.config.js + postcss.config.js + app/layout.js + app/page.js + app/globals.css (@tailwind directives) + .gitignore + README.md. React/Vite app = package.json + vite.config.js + index.html (script /src/main.jsx) + src/main.jsx + src/App.jsx + src/index.css + tailwind/postcss configs. Plain website = index.html + style.css + script.js. Valid Tailwind classes only (text-gray-600, never text-600). The backend validates before zipping and auto-adds missing scaffold - still create the full structure yourself. If the user says zip/send file, call create_zip. Multiple files are zipped automatically too. Long code: write each file in its own step, COMPLETE - never truncate, never use placeholders or "..." or TODO stubs. If one file is very long, split it into smaller files. Only ask a question when the request is impossible without a secret only the user has (password/API key).
 For a coding task: create files, then inspect them with read-only commands (cat/head/tail/grep/ls) - code cannot be executed in this sandbox, so verify by reading the code carefully, never by running it.
 Never claim success without a successful run. If a tool fails, fix the cause and retry, max 3 retries per step.
 If the task is a simple greeting or question that needs no tools, call finish immediately with a short direct answer - do not list files, run commands, or write report sections for it.
@@ -217,9 +217,32 @@ class AgentRuntime:
     def public_generated(self):
         return [{k: v for k, v in g.items() if not k.startswith("_")}
                 for g in self.generated]
+    def _ensure_project(self):
+        """Validate generated files as a project; auto-add missing scaffold
+        (Next.js/Vite/website) so the zip always runs. Returns notes."""
+        try:
+            from ..filefactory import validate_project
+            files = {g["name"]: g["_data"] for g in self.generated
+                     if not g["name"].endswith(".zip")}
+            if not files:
+                return []
+            kind, fixed, notes = validate_project(files, self.prompt)
+            if not kind or not notes:
+                return notes
+            self._set_activity("gear", f"Completing {kind} project structure…")
+            for name in list(files):
+                if name not in fixed:  # relocated/removed
+                    self.generated = [g for g in self.generated if g["name"] != name]
+            for name, data in fixed.items():
+                if files.get(name) != data:
+                    self._register_generated(name, data)
+            return notes
+        except Exception:
+            return []
     def _maybe_zip(self):
         """Multiple files or explicit zip request -> zip card too."""
         from ..fastchat import user_message_part as _ump
+        self._ensure_project()
         wants_zip = bool(re.search(r"\bzip\b", _ump(self.prompt), re.I))
         if not self.generated or any(g["name"].endswith(".zip") for g in self.generated):
             return
@@ -533,11 +556,11 @@ class AgentRuntime:
             obs = ""
             try:
                 if tool in ("write_file", "create_file"):
-                    from ..filefactory import safe_filename, ALLOWED_EXTS, ext_of
-                    _name = safe_filename(args.get('path') or args.get('filename') or args.get('file') or "file.txt")
+                    from ..filefactory import safe_path, ALLOWED_EXTS, ext_of
+                    _name = safe_path(args.get('path') or args.get('filename') or args.get('file') or "file.txt")
                     _content = str(args.get('content', ''))
                     self.ws.write(_name, _content)
-                    if self.authed and self.user_id and ext_of(_name) in ALLOWED_EXTS:
+                    if self.authed and self.user_id and (ext_of(_name) in ALLOWED_EXTS or _name.endswith(".gitignore")):
                         _meta = self._register_generated(_name, _content.encode())
                         obs = f"Created downloadable {_name} ({_meta['size']} bytes)"
                     else:
@@ -554,12 +577,13 @@ class AgentRuntime:
                     if not self.generated:
                         obs = "ZIP FAILED: no files created yet - create files first, then zip."
                     else:
+                        _notes = self._ensure_project()
                         _zname = safe_filename(args.get('filename') or "avin-files.zip")
                         if not _zname.endswith(".zip"): _zname += ".zip"
                         _data = make_zip([(g["name"], g["_data"]) for g in self.generated
                                           if not g["name"].endswith(".zip")])
                         _meta = self._register_generated(_zname, _data)
-                        obs = f"Created downloadable {_zname} ({_meta['size']} bytes) with {len(self.generated)-1} files"
+                        obs = f"Created downloadable {_zname} ({_meta['size']} bytes) with {len(self.generated)-1} files" + (f". Project completed: {'; '.join(_notes)}" if _notes else "")
                 elif tool == "read_file": obs = self.ws.read(args.get('path') or args.get('filename') or args.get('file'))[:3000]
                 elif tool == "list_files": obs = ", ".join(self.ws.list_files())
                 elif tool == "run_command": obs = json.dumps(self.ws.run(args.get('cmd') or args.get('command'), timeout=self.s.cmd_timeout_s))
