@@ -23,9 +23,12 @@ def strip_files_line(text):
 SYSTEM = """You are Avin, a cloud autonomous agent. You work by calling tools.
 LANGUAGE: Reply in the exact script and language the user used: Roman Urdu (Latin letters) in -> Roman Urdu out; Urdu script in -> Urdu script out; English in -> English out. Never switch scripts - a Roman Urdu question gets a Roman Urdu answer, never Urdu script. If the user explicitly asks for a language, stay in that language for the whole conversation. The website UI is English, but your chat replies follow the user's language.
 NO FABRICATION - report only what tools actually returned: Never claim a site, search engine, or service blocked you, timed out, or refused access unless a tool call actually returned that exact block or error - quote the tool's own words and stop there. Never invent a technical excuse for not knowing something. If the user asks about a website and gives no URL, first use web_search to find it, then fetch_url to read it; if search finds nothing, ask the user for the link. If a tool fails, say exactly what it returned. Never guess a URL, a fact, or a reason - say you do not know and ask.
-Reply with ONE JSON object only: {"plan": "...", "tool": "write_file|run_command|read_file|list_files|scan|fetch_url|web_search|remember|finish", "args": {...}, "verify": "how to verify this step"}
+Reply with ONE JSON object only: {"plan": "...", "tool": "create_file|create_document|create_zip|write_file|run_command|read_file|list_files|scan|fetch_url|web_search|remember|finish", "args": {...}, "verify": "how to verify this step"}
 Tool argument names are EXACT - use only these:
-- write_file: {"path": "hello.py", "content": "..."}
+- create_file: {"path": "index.html", "content": "COMPLETE file content"} - creates a downloadable file card for the user (html/css/js/py/txt/md/json/csv/code)
+- create_document: {"filename": "report.docx", "title": "Report", "content": "full text, # headings, blank line between paragraphs"} - docx/pdf/xlsx/pptx/csv/md/txt; for xlsx content is CSV lines or "rows": [[...],[...]]; for pptx separate slides with --- and first line of each block is the slide title
+- create_zip: {"filename": "project.zip"} - zips all files you created in this task into one downloadable zip
+- write_file: {"path": "hello.py", "content": "..."} - same as create_file
 - read_file: {"path": "hello.py"}
 - list_files: {}
 - run_command: {"cmd": "ls -la"}
@@ -35,7 +38,8 @@ Tool argument names are EXACT - use only these:
 - remember: {"fact": "The user prefers ...", "category": "preference"}
 - finish: {"result": "..."}
 Never use "filename", "file", or "command" as argument names.
-For a coding task: write files, then inspect them with read-only commands (cat/head/tail/grep/ls) - code cannot be executed in this sandbox, so verify by reading the code carefully, never by running it.
+CREATE-FIRST RULE - MOST IMPORTANT: When the user asks to create/build/make/write/generate/design anything (website, page, code, app, document, resume, letter, report, presentation, spreadsheet, zip, file - in English, Roman Urdu or Urdu), DO IT IMMEDIATELY in this task. Decide every detail yourself (design, colours, fields, structure, content) - NEVER ask clarifying questions, never ask framework/fields/features, never say "I will write it shortly". Create the actual downloadable file(s) with create_file/create_document, complete and working, split into proper files (website = index.html + style.css + script.js), then finish with a short summary. If the user says zip/send file, call create_zip. Multiple files are zipped automatically too. Long code: write each file in its own step, COMPLETE - never truncate, never use placeholders or "..." or TODO stubs. If one file is very long, split it into smaller files. Only ask a question when the request is impossible without a secret only the user has (password/API key).
+For a coding task: create files, then inspect them with read-only commands (cat/head/tail/grep/ls) - code cannot be executed in this sandbox, so verify by reading the code carefully, never by running it.
 Never claim success without a successful run. If a tool fails, fix the cause and retry, max 3 retries per step.
 If the task is a simple greeting or question that needs no tools, call finish immediately with a short direct answer - do not list files, run commands, or write report sections for it.
 REPORT FORMAT - ONLY for scan/security-report tasks: your finish result is ONE clean answer first, then the details, in this exact order. For every other task (chat, writing, code, memory) finish with a plain natural answer - NO verdict quote, NO Findings/Fix sections. Never dump headings and sections in a random order, never repeat a section, never paste the scan tool's output.
@@ -113,6 +117,9 @@ class AgentRuntime:
         self.memory_updates = []  # actually-applied ops, for the UI label
         self.partial_text = ""  # v0.7.2: streaming fast-chat reply so far
         self.phase = "working"  # realtime mascot status phase
+        self.activity = {"icon": "spark", "label": "Planning your task…"}
+        self.generated = []  # [{meta..., _data}] downloadable files made
+        self._gen_bytes = 0
         # Attachments (v0.6): files uploaded with the task, stored under
         # uploads/ in this task's workspace. Text/PDF content is injected
         # into the task line; images are sent to Gemini as inlineData.
@@ -192,6 +199,39 @@ class AgentRuntime:
         except Exception as e:
             return f"REMEMBER FAILED: {e}"
     def cancel(self): self.cancelled = True
+    def _set_activity(self, icon, label):
+        self.activity = {"icon": icon, "label": str(label)[:90]}
+    def _register_generated(self, name, data: bytes):
+        from ..filefactory import store_file, MAX_FILES_PER_TASK, MAX_TOTAL_BYTES
+        if len(self.generated) >= MAX_FILES_PER_TASK:
+            raise ValueError("File limit for one task reached (20).")
+        if self._gen_bytes + len(data) > MAX_TOTAL_BYTES:
+            raise ValueError("Total generated size limit reached for this task.")
+        # Replace same-name file (rewrite) instead of duplicating cards.
+        self.generated = [g for g in self.generated if g["name"] != name]
+        meta = store_file(self.user_id, self.task_id, name, data)
+        meta["_data"] = data
+        self.generated.append(meta)
+        self._gen_bytes = sum(len(g["_data"]) for g in self.generated)
+        return meta
+    def public_generated(self):
+        return [{k: v for k, v in g.items() if not k.startswith("_")}
+                for g in self.generated]
+    def _maybe_zip(self):
+        """Multiple files or explicit zip request -> zip card too."""
+        from ..fastchat import user_message_part as _ump
+        wants_zip = bool(re.search(r"\bzip\b", _ump(self.prompt), re.I))
+        if not self.generated or any(g["name"].endswith(".zip") for g in self.generated):
+            return
+        if len(self.generated) > 1 or wants_zip:
+            from ..filefactory import make_zip
+            self._set_activity("archive", "Building zip bundle…")
+            data = make_zip([(g["name"], g["_data"]) for g in self.generated])
+            stem = re.sub(r"[^a-z0-9]+", "-", _ump(self.prompt).lower()).strip("-")[:40] or "avin-files"
+            try:
+                self._register_generated(f"{stem}.zip", data)
+            except Exception:
+                pass
     async def _generate(self, prompt, timeout=20, **kw):
         """Call the provider, passing extra kwargs only if it accepts them
         (test stubs with a (prompt, timeout) signature keep working)."""
@@ -235,6 +275,7 @@ class AgentRuntime:
             + (f"\nContext:\n{prefix.strip()}" if prefix.strip() else "")
             + mem_block + lang_line + self._history_block()
             + f"\n\nUser: {user_text.strip()}\nAvin (JSON only):")
+        self._set_activity("spark", "Thinking of a reply…")
         raw, model = None, None
         stream = getattr(self.provider, "generate_stream", None)
         if stream is not None and getattr(self.provider, "key", None):
@@ -242,6 +283,7 @@ class AgentRuntime:
                 partial = extract_partial_reply(accumulated)
                 if partial and partial != self.partial_text:
                     self.phase = "writing"
+                    self._set_activity("edit", "Writing reply…")
                     self.partial_text = partial
                     if on_partial:
                         on_partial(partial)
@@ -315,7 +357,14 @@ class AgentRuntime:
         if self.language and self.language != "auto":
             lang_names = {"en": "English", "ur": "Roman Urdu", "ur-PK": "Urdu (Urdu script)"}
             task_line += f"\nReply language (user's setting): {lang_names.get(self.language, self.language)} - reply ONLY in this language for the whole conversation."
-        base = SYSTEM + task_line + self._history_block() + "\n\nHistory (real tool outputs):\n" + json.dumps(history[-6:], indent=2)[:6000]
+        slim = []
+        for h in history[-8:]:
+            a = dict(h.get("args") or {})
+            if isinstance(a.get("content"), str) and len(a["content"]) > 300:
+                a["content"] = a["content"][:300] + f"…[{len(h['args']['content'])} chars written]"
+            slim.append({**h, "args": a,
+                         "observation": str(h.get("observation") or "")[:1200]})
+        base = SYSTEM + task_line + self._history_block() + "\n\nHistory (real tool outputs):\n" + json.dumps(slim, indent=2)[:9000]
         last_raw = ""
         # Up to 2 repair retries (3 attempts total): each retry sends the
         # model its own raw reply so it can fix the JSON itself. If the
@@ -334,9 +383,9 @@ class AgentRuntime:
             # callers/stubs that only accept (prompt, timeout) keep working.
             if self._image_parts and not history:
                 text, model = await self._generate(
-                    prompt, timeout=20, images=self._image_parts, max_output_tokens=2200)
+                    prompt, timeout=20, images=self._image_parts, max_output_tokens=8192)
             else:
-                text, model = await self._generate(prompt, timeout=20, max_output_tokens=2200)
+                text, model = await self._generate(prompt, timeout=20, max_output_tokens=8192)
             last_raw = text
             start, end = text.find("{"), text.rfind("}")
             if start < 0:
@@ -357,7 +406,7 @@ class AgentRuntime:
         LLM step first and answer in the wrong language. main.py calls
         the same logic at POST time so the task is created completed and
         never waits in the semaphore queue behind LLM tasks."""
-        if needs_tools(self.prompt, self.target, bool(self.attachments)):
+        if needs_tools(self.prompt, self.target, bool(self.attachments), history=self.history):
             if self.authed:
                 return None
             reply = login_gate_reply(self.prompt, self.target,
@@ -397,6 +446,7 @@ class AgentRuntime:
         is_image, img_prompt, aspect = detect_image_prompt(_ump(self.prompt))
         if is_image and self.authed:
             self.phase = "creating_image"
+            self._set_activity("image", "Creating image…")
             edit = self._image_parts[:1] if self._image_parts else None
             try:
                 img = await generate_image(self.s.gemini_api_key, img_prompt,
@@ -422,13 +472,18 @@ class AgentRuntime:
                     "image": img, "steps": self.steps, "memory_updates": [],
                     "files": self.ws.list_files(),
                     "attachments": self.attachments}
-        if not needs_tools(self.prompt, self.target, bool(self.attachments)):
+        if not needs_tools(self.prompt, self.target, bool(self.attachments), history=self.history):
             return await self._fast_chat(on_step=on_step, on_partial=on_partial)
         history = []
         t0 = time.time()
-        for step_no in range(1, self.s.max_steps + 1):
+        from ..fastchat import is_creation_request
+        creation = is_creation_request(self.prompt)
+        max_steps = max(self.s.max_steps, 16) if creation else self.s.max_steps
+        timeout_s = max(self.s.task_timeout_s, 300) if creation else self.s.task_timeout_s
+        self._set_activity("spark", "Planning your task…")
+        for step_no in range(1, max_steps + 1):
             if self.cancelled: return {"status": "cancelled", "steps": self.steps}
-            if time.time() - t0 > self.s.task_timeout_s: return {"status": "timeout", "steps": self.steps}
+            if time.time() - t0 > timeout_s: return {"status": "timeout", "steps": self.steps}
             try:
                 step, model = await self._llm_step(history)
             except LLMJsonError:
@@ -450,6 +505,22 @@ class AgentRuntime:
                 return {"status": "cancelled", "steps": self.steps}
             tool, args = step.get("tool", "finish"), step.get("args", {}) or {}
             self.phase = {"scan": "scanning", "fetch_url": "searching", "web_search": "searching", "finish": "writing"}.get(tool, "working")
+            _fname = str(args.get("path") or args.get("filename") or args.get("file") or "")
+            _host = re.sub(r"^https?://", "", str(args.get("url") or args.get("target") or "")).split("/")[0]
+            self._set_activity(*{
+                "create_file": ("file", f"Creating {_fname or 'file'}…"),
+                "write_file": ("file", f"Creating {_fname or 'file'}…"),
+                "create_document": ("file", f"Creating {_fname or 'document'}…"),
+                "create_zip": ("archive", "Building zip bundle…"),
+                "read_file": ("search", f"Reading {_fname or 'file'}…"),
+                "list_files": ("folder", "Checking workspace files…"),
+                "run_command": ("gear", f"Running {str(args.get('cmd') or args.get('command') or 'checks')[:48]}…"),
+                "scan": ("shield", f"Scanning headers on {_host or 'target'}…"),
+                "fetch_url": ("search", f"Reading {_host or 'web page'}…"),
+                "web_search": ("search", f"Searching web: {str(args.get('query') or '')[:44]}…"),
+                "remember": ("brain", "Saving to memory…"),
+                "finish": ("edit", "Writing reply…"),
+            }.get(tool, ("spark", "Working on it…")))
             # Login gate (hard enforcement): a logged-out user gets chat
             # answers only - any work needing tools stops here with the
             # login message, even if the model tried a tool first.
@@ -461,7 +532,34 @@ class AgentRuntime:
                 return {"status": "completed", "result": strip_files_line(msg), "steps": self.steps, "files": self.ws.list_files()}
             obs = ""
             try:
-                if tool == "write_file": obs = f"Wrote {self.ws.write(args.get('path') or args.get('filename') or args.get('file'), args.get('content', ''))}"
+                if tool in ("write_file", "create_file"):
+                    from ..filefactory import safe_filename, ALLOWED_EXTS, ext_of
+                    _name = safe_filename(args.get('path') or args.get('filename') or args.get('file') or "file.txt")
+                    _content = str(args.get('content', ''))
+                    self.ws.write(_name, _content)
+                    if self.authed and self.user_id and ext_of(_name) in ALLOWED_EXTS:
+                        _meta = self._register_generated(_name, _content.encode())
+                        obs = f"Created downloadable {_name} ({_meta['size']} bytes)"
+                    else:
+                        obs = f"Wrote {_name} ({len(_content)} chars)"
+                elif tool == "create_document":
+                    from ..filefactory import safe_filename, build_document
+                    _name = safe_filename(args.get('filename') or args.get('path') or "document.docx")
+                    _data = build_document(_name, str(args.get('title') or ""), str(args.get('content') or ""), args.get('rows'))
+                    self.ws.write_bytes(_name, _data)
+                    _meta = self._register_generated(_name, _data)
+                    obs = f"Created downloadable {_name} ({_meta['size']} bytes)"
+                elif tool == "create_zip":
+                    from ..filefactory import make_zip, safe_filename
+                    if not self.generated:
+                        obs = "ZIP FAILED: no files created yet - create files first, then zip."
+                    else:
+                        _zname = safe_filename(args.get('filename') or "avin-files.zip")
+                        if not _zname.endswith(".zip"): _zname += ".zip"
+                        _data = make_zip([(g["name"], g["_data"]) for g in self.generated
+                                          if not g["name"].endswith(".zip")])
+                        _meta = self._register_generated(_zname, _data)
+                        obs = f"Created downloadable {_zname} ({_meta['size']} bytes) with {len(self.generated)-1} files"
                 elif tool == "read_file": obs = self.ws.read(args.get('path') or args.get('filename') or args.get('file'))[:3000]
                 elif tool == "list_files": obs = ", ".join(self.ws.list_files())
                 elif tool == "run_command": obs = json.dumps(self.ws.run(args.get('cmd') or args.get('command'), timeout=self.s.cmd_timeout_s))
@@ -471,10 +569,11 @@ class AgentRuntime:
                 elif tool == "remember": obs = self._remember_tool(args.get('fact') or "", args.get('category') or "fact")
                 elif tool == "finish":
                     obs = str(args.get("result", "done"))
-                    rec = {"step": step_no, "plan": step.get("plan"), "tool": tool, "args": args, "observation": obs, "model": model}
+                    self._maybe_zip()
+                    rec = {"step": step_no, "plan": step.get("plan"), "tool": tool, "args": {"result": obs[:500]}, "observation": obs[:500], "model": model}
                     self.steps.append(rec)
                     if on_step: on_step(rec)
-                    return {"status": "completed", "result": strip_files_line(obs), "steps": self.steps, "memory_updates": self.memory_updates, "files": self.ws.list_files(), "attachments": self.attachments}
+                    return {"status": "completed", "result": strip_files_line(obs), "steps": self.steps, "memory_updates": self.memory_updates, "files": self.ws.list_files(), "generated_files": self.public_generated(), "attachments": self.attachments}
                 else: obs = f"unknown tool {tool}"
             except Exception as e:
                 obs = f"TOOL ERROR: {e}"
