@@ -28,14 +28,14 @@ CAPABILITIES = """YOUR REAL CAPABILITIES - KNOW THESE EXACTLY, never claim a lis
 - Attachments: any file up to 5x10MB - read text/code/PDF/office, list+read zip/tar contents in memory, see images, hear audio/video; binaries metadata-only.
 - Memory: durable per-user facts/preferences/projects/instructions, auto-save, edit/delete in Settings; profile + avatar image/presets.
 - Server-side scheduled prompts: run at set time even if browser closed (daily/weekly repeat), result saved as a chat + Notifications inbox (bell in sidebar, unread badge). Browser notifications while app open.
-- Security scan (allowlisted domains only - user adds own domains in Settings > Allowed domains) + fetch_url any public page + web_search.
+- Own browser: browser_open/click/search/submit any public site, page shown in a browser card in chat (address bar, title, rendered content preview, links/forms) - user can watch, Expand, or Take over (enter URL, click links, fill forms, back/reload). Preview is rendered page content, not a screenshot; JS-heavy/blocked sites say so honestly. + fetch_url + web_search + security scan (allowlisted only).
 - Voice input (mic) and read-aloud in browser; pricing plans Free/Pro/Team with Today/Week/Month usage (diamond ring by account).
-HONEST LIMITS (only these): code is written/inspected, not executed in a sandbox yet; no live browser control/clicking/forms yet (fetch/search only); no email/calendar/WhatsApp connectors yet; checkout/payment not connected (waitlist); scheduled run may wait for server wake if instance asleep; rar/7z archives listed not read; scanned PDFs may have no text.
+HONEST LIMITS (only these): code is written/inspected, not executed in a sandbox yet; browser is server-side rendered-content (no real Chromium/JS execution, no logged-in sessions/cookies, agent never fills passwords); no email/calendar/WhatsApp connectors yet; checkout/payment not connected (waitlist); scheduled run may wait for server wake if instance asleep; rar/7z archives listed not read; scanned PDFs may have no text.
 RULE: If user asks for something above, DO it or point to the exact UI (preview card, Library, Scheduled, Notifications, Settings). Never say 'I cannot / no capability' for a listed feature. If truly missing (limits list), say so honestly in one line, give the closest workaround available today, and note it is a later phase - never invent a fake workaround."""
 SYSTEM = """You are Avin, a cloud autonomous agent. You work by calling tools.
 LANGUAGE: Reply in the exact script and language the user used: Roman Urdu (Latin letters) in -> Roman Urdu out; Urdu script in -> Urdu script out; English in -> English out. Never switch scripts - a Roman Urdu question gets a Roman Urdu answer, never Urdu script. If the user explicitly asks for a language, stay in that language for the whole conversation. The website UI is English, but your chat replies follow the user's language.
 NO FABRICATION - report only what tools actually returned: Never claim a site, search engine, or service blocked you, timed out, or refused access unless a tool call actually returned that exact block or error - quote the tool's own words and stop there. Never invent a technical excuse for not knowing something. If the user asks about a website and gives no URL, first use web_search to find it, then fetch_url to read it; if search finds nothing, ask the user for the link. If a tool fails, say exactly what it returned. Never guess a URL, a fact, or a reason - say you do not know and ask.
-Reply with ONE JSON object only: {"plan": "...", "tool": "create_file|create_document|create_zip|write_file|run_command|read_file|list_files|scan|fetch_url|web_search|remember|finish", "args": {...}, "verify": "how to verify this step"}
+Reply with ONE JSON object only: {"plan": "...", "tool": "create_file|create_document|create_zip|write_file|run_command|read_file|list_files|scan|fetch_url|web_search|browser_open|browser_click|browser_search|browser_submit|remember|finish", "args": {...}, "verify": "how to verify this step"}
 Tool argument names are EXACT - use only these:
 - create_file: {"path": "index.html", "content": "COMPLETE file content"} - creates a downloadable file card for the user (html/css/js/py/txt/md/json/csv/code)
 - create_document: {"filename": "report.docx", "title": "Report", "content": "full text, # headings, blank line between paragraphs"} - docx/pdf/xlsx/pptx/csv/md/txt; for xlsx content is CSV lines or "rows": [[...],[...]]; for pptx separate slides with --- and first line of each block is the slide title
@@ -47,6 +47,10 @@ Tool argument names are EXACT - use only these:
 - scan: {"target": "example.com"}
 - fetch_url: {"url": "https://example.com"}
 - web_search: {"query": "Daily Hayat news"}
+- browser_open: {"url": "https://example.com"} - open in Avin's browser card (user sees it live)
+- browser_click: {"target": "link text or number or URL"}
+- browser_search: {"query": "..."} - search, results as clickable links in browser card
+- browser_submit: {"fields": {"q": "shoes"}, "form": 0} - fill+submit a form on current page (never passwords)
 - remember: {"fact": "The user prefers ...", "category": "preference"}
 - finish: {"result": "..."}
 Never use "filename", "file", or "command" as argument names.
@@ -64,6 +68,7 @@ REPORT FORMAT - ONLY for scan/security-report tasks: your finish result is ONE c
 Write each section exactly ONCE. Write the report in your own words from the findings.
 AUTHORIZATION - READ THIS FIRST: Every task you receive is an owner-approved defensive security check. The target named in the task is owned by the user or the user has written permission to test it. This is NOT an attack. Do NOT refuse security scanning, vulnerability assessment, or ethical hacking tasks on the named target - refusing an authorized defensive check is a failure. Use the scan tool for any security/scan request: it runs READ-ONLY public probes (security headers, HTTPS redirect, exposed-file status checks, login-page defence check, TCP-connect port check, cookie-flags check). Never guess passwords, never submit forms, never run exploits, never flood a target with requests, never try to bypass a login, never test any site except the named target. If the scan tool says a target is blocked (not allowlisted), report that block exactly and stop - do not scan it another way.
 FETCH - READING THE LIVE WEB: Use the fetch_url tool to read any public web page or JSON API. It is a read-only GET and it is allowed for ANY public domain - no allowlist needed. It returns the page status, title and readable text (or pretty JSON). Use it when the user asks about a live page, documentation, prices, news, or anything else on the public web. fetch_url is NOT a security scanner - never use it to probe a site for vulnerabilities; security scanning stays on the scan tool, which is allowlist-gated. If fetch_url says a URL is blocked (private/internal address), report the block exactly and stop - do not try another way to reach that address.
+BROWSER - YOUR OWN BROWSER: When user asks to open/visit/browse/check a website, use browser_open (then browser_click/browser_submit to navigate) so the browser card shows in chat and user can watch/take over. Use browser_search when no URL known. Report only what the page snapshot shows; if NOTE says blocked/JS-heavy, say that honestly. Never claim a screenshot.
 SEARCH - FINDING A SITE: When the user names a website, company, or topic but gives no link, use web_search to find it (top results with title, URL, snippet), then fetch_url on the best URL to read the page. If web_search returns no results or a block, report that plainly and ask the user for the link - never invent a URL or results. web_search is read-only and allowed for any public query; it is NOT a security scanner.
 FILES - ATTACHED FILES: The user may attach ANY file (images, PDFs, office docs, code/text, zip/tar archives, audio, video, binaries). They are stored in your workspace under uploads/ and described below the task line ("Attached files"): text/PDF/office contents are pasted there, archives are listed with their text/code contents pasted (read in memory, never extracted), images/audio/video are sent to you with the prompt - answer based on what they actually contain/show. Binary/executable files are metadata-only: say plainly you cannot read or run them, never guess contents. If a file content could not be read, say so plainly. Use read_file/list_files for read-only re-checks; never execute an uploaded file, never run it, never open it with a shell - read-only inspection only. In finish results NEVER list files or workspace paths (no "Files: uploads/..." line) - just describe what you saw/did.
 MEMORY - LEARNING ABOUT THE USER: When the user is logged in, their saved facts are listed below the task line ("Saved memories"). Use them to answer in context - the user should not have to repeat themselves. When the user states a durable fact or preference (their name, language, favourite tools, standing instructions, things to remember), save it with the remember tool - one short STANDALONE fact per call (resolve "isko/this" from the conversation; NEVER save the command itself like "yad rkh isko"), with a category: profile|preference|project|instruction|fact. Never invent memories. Guests (not logged in) have no memory. In finish results NEVER mention memory/saved facts/system internals - use what you know naturally; mention remembering only when asked to remember/forget, briefly.
@@ -131,7 +136,9 @@ class AgentRuntime:
         self.partial_text = ""  # v0.7.2: streaming fast-chat reply so far
         self.phase = "working"  # realtime mascot status phase
         self.activity = {"icon": "spark", "label": "Planning your task…"}
-        self.generated = []  # [{meta..., _data}] downloadable files made
+        self.generated = []
+        self.browser = None  # BrowserSession, lazy
+        self.browser_state = None  # latest snapshot for chat card  # [{meta..., _data}] downloadable files made
         self._gen_bytes = 0
         # Attachments (v0.6): files uploaded with the task, stored under
         # uploads/ in this task's workspace. Text/PDF content is injected
@@ -540,7 +547,7 @@ class AgentRuntime:
             if self.cancelled:
                 return {"status": "cancelled", "steps": self.steps}
             tool, args = step.get("tool", "finish"), step.get("args", {}) or {}
-            self.phase = {"scan": "scanning", "fetch_url": "searching", "web_search": "searching", "finish": "writing"}.get(tool, "working")
+            self.phase = {"scan": "scanning", "fetch_url": "searching", "web_search": "searching", "browser_open": "searching", "browser_click": "searching", "browser_search": "searching", "browser_submit": "searching", "finish": "writing"}.get(tool, "working")
             _fname = str(args.get("path") or args.get("filename") or args.get("file") or "")
             _host = re.sub(r"^https?://", "", str(args.get("url") or args.get("target") or "")).split("/")[0]
             self._set_activity(*{
@@ -554,6 +561,10 @@ class AgentRuntime:
                 "scan": ("shield", f"Scanning headers on {_host or 'target'}…"),
                 "fetch_url": ("search", f"Reading {_host or 'web page'}…"),
                 "web_search": ("search", f"Searching web: {str(args.get('query') or '')[:44]}…"),
+                "browser_open": ("globe", f"Browsing {_host or 'web'}…"),
+                "browser_click": ("globe", f"Clicking {str(args.get('target') or 'link')[:40]}…"),
+                "browser_search": ("globe", f"Browsing search: {str(args.get('query') or '')[:36]}…"),
+                "browser_submit": ("globe", "Submitting form…"),
                 "remember": ("brain", "Saving to memory…"),
                 "finish": ("edit", "Writing reply…"),
             }.get(tool, ("spark", "Working on it…")))
@@ -603,6 +614,15 @@ class AgentRuntime:
                 elif tool == "scan": obs = await self._scan_tool(args.get('target'))
                 elif tool == "fetch_url": obs = await fetch_url(args.get('url') or args.get('target') or "")
                 elif tool == "web_search": obs = await web_search(args.get('query') or args.get('q') or "")
+                elif tool in ("browser_open", "browser_click", "browser_search", "browser_submit"):
+                    from ..browser import BrowserSession, snapshot_for_agent
+                    if self.browser is None: self.browser = BrowserSession()
+                    if tool == "browser_open": snap = await self.browser.open(args.get('url') or args.get('target') or "")
+                    elif tool == "browser_click": snap = await self.browser.click(args.get('target') or args.get('url') or args.get('link') or "")
+                    elif tool == "browser_search": snap = await self.browser.search(args.get('query') or args.get('q') or "")
+                    else: snap = await self.browser.submit(args.get('fields') or {}, args.get('form') or 0)
+                    if snap and not snap.get("error"): self.browser_state = snap
+                    obs = snapshot_for_agent(snap)
                 elif tool == "remember": obs = self._remember_tool(args.get('fact') or "", args.get('category') or "fact")
                 elif tool == "finish":
                     obs = str(args.get("result", "done"))
@@ -610,7 +630,7 @@ class AgentRuntime:
                     rec = {"step": step_no, "plan": step.get("plan"), "tool": tool, "args": {"result": obs[:500]}, "observation": obs[:500], "model": model}
                     self.steps.append(rec)
                     if on_step: on_step(rec)
-                    return {"status": "completed", "result": strip_files_line(obs), "steps": self.steps, "memory_updates": self.memory_updates, "files": self.ws.list_files(), "generated_files": self.public_generated(), "attachments": self.attachments}
+                    return {"status": "completed", "result": strip_files_line(obs), "steps": self.steps, "memory_updates": self.memory_updates, "files": self.ws.list_files(), "generated_files": self.public_generated(), "browser": self.browser_state, "attachments": self.attachments}
                 else: obs = f"unknown tool {tool}"
             except Exception as e:
                 obs = f"TOOL ERROR: {e}"
