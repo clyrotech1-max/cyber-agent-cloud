@@ -8,7 +8,7 @@ from .agent.runtime import AgentRuntime
 from .scan import run_full_scan, build_report
 from . import auth as authmod
 from .fastchat import needs_tools, instant_reply, login_gate_reply
-app = FastAPI(title="Avin Cloud", version="0.7.24")
+app = FastAPI(title="Avin Cloud", version="0.7.25")
 # --- security headers (P0): added to EVERY response by middleware below.
 # HSTS has no preload (Render is the only ingress; preloading a free-tier
 # custom domain is out of scope). CSP is Report-Only first: Next.js static
@@ -23,7 +23,7 @@ SECURITY_HEADERS = {
 }
 # API paths get Cache-Control: no-store (never cache auth/task/scan data).
 # Static frontend files are served from "/" and are NOT in this list.
-_API_PREFIXES = ("/tasks", "/auth", "/user", "/scan", "/allowed-domains", "/health", "/billing", "/files")
+_API_PREFIXES = ("/tasks", "/auth", "/user", "/scan", "/allowed-domains", "/health", "/billing", "/files", "/scheduled", "/notifications")
 @app.middleware("http")
 async def _security_headers(request: Request, call_next):
     response = await call_next(request)
@@ -291,7 +291,7 @@ def _task_rate_check(ip, daily_limit=None):
 @app.get("/health")
 def health():
     from .db import backend_name
-    return {"ok": True, "service": "cybnet-ai-cloud", "version": "0.7.24", "gemini_configured": bool(settings.gemini_api_key), "allowed_domains": settings.allowed_domains, "db": backend_name()}
+    return {"ok": True, "service": "cybnet-ai-cloud", "version": "0.7.25", "gemini_configured": bool(settings.gemini_api_key), "allowed_domains": settings.allowed_domains, "db": backend_name()}
 # --- billing / pricing (v0.7.18): plans + limits; checkout not connected
 # yet, upgrade = honest waitlist, never a fake payment success. ---
 from . import billing as billingmod
@@ -306,6 +306,7 @@ def billing_me(request: Request):
         return JSONResponse({"error": "Not logged in."}, status_code=401)
     plan = billingmod.plan_of(u)
     return {"plan": plan, "usage": billingmod.get_usage(u["id"]),
+            "periods": billingmod.usage_periods(u["id"], plan),
             "waitlist_plan": billingmod.waitlist_plan(u["id"]),
             "checkout": "coming_soon"}
 class WaitlistIn(BaseModel):
@@ -532,6 +533,132 @@ async def ws_task(ws: WebSocket, tid: str):
                 await ws.send_json({"task_id": tid, "steps": rt.steps})
             await asyncio.sleep(1)
     except WebSocketDisconnect: pass
+
+
+# --- server-side scheduled tasks + notification inbox (Phase 2) ---
+from . import scheduler as schedmod
+async def _execute_scheduled(item):
+    """Run one due scheduled prompt on the server (browser may be
+    closed), save the result as a chat in the user's account."""
+    tid = uuid.uuid4().hex[:12]
+    c = db(); c.execute("INSERT INTO tasks VALUES (?,?,?,?,datetime('now'))",
+                        (tid, item["prompt"], "running", "")); c.commit(); c.close()
+    rt = AgentRuntime(settings, tid, item["prompt"], None, authed=True,
+                      user_id=item["user_id"])
+    runtimes[tid] = rt
+    async with _TASK_SEM:
+        out = await rt.run()
+    c = db(); c.execute("UPDATE tasks SET status=?, result=? WHERE id=?",
+                        (out.get("status"), json.dumps(out)[:2500000], tid))
+    c.commit(); c.close()
+    if out.get("status") not in ("completed", "max_steps"):
+        raise RuntimeError(str(out.get("result") or out.get("status") or "failed")[:300])
+    text = str(out.get("result") or "Done.")
+    chat_id = str(uuid.uuid4())
+    now = int(time.time() * 1000)
+    chat = {"id": chat_id, "title": "Scheduled: " + item["prompt"][:40],
+            "titleManual": True,
+            "messages": [
+                {"role": "user", "text": item["prompt"]},
+                {"role": "assistant", "text": text,
+                 "generatedFiles": rt.public_generated(),
+                 "memoryUpdates": out.get("memory_updates") or []}],
+            "createdAt": now, "updatedAt": now, "pinned": False,
+            "archived": False, "projectId": None}
+    chats = authmod.get_user_chats(item["user_id"])
+    chats = [chat] + [x for x in chats if isinstance(x, dict) and x.get("id") != chat_id]
+    authmod.save_user_chats(item["user_id"], chats[:200])
+    return {"chat_id": chat_id, "summary": text[:300]}
+
+@app.on_event("startup")
+async def _start_scheduler():
+    asyncio.create_task(schedmod.scheduler_loop(_execute_scheduled))
+
+class ScheduledIn(BaseModel):
+    prompt: str = ""
+    at: float = 0
+    repeat: str = "none"
+class ScheduledPatchIn(BaseModel):
+    paused: bool | None = None
+class ScheduledImportIn(BaseModel):
+    items: list = []
+@app.get("/scheduled")
+def scheduled_list(request: Request):
+    u = _current_user(request)
+    if not u:
+        return JSONResponse({"error": "Not logged in."}, status_code=401)
+    return {"ok": True, "scheduled": schedmod.list_scheduled(u["id"]),
+            "server_side": True}
+@app.post("/scheduled")
+def scheduled_create(body: ScheduledIn, request: Request):
+    u = _current_user(request)
+    if not u:
+        return JSONResponse({"error": "Not logged in."}, status_code=401)
+    try:
+        item = schedmod.create_scheduled(u["id"], body.prompt, body.at, body.repeat)
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    return {"ok": True, "item": item}
+@app.post("/scheduled/import")
+def scheduled_import(body: ScheduledImportIn, request: Request):
+    u = _current_user(request)
+    if not u:
+        return JSONResponse({"error": "Not logged in."}, status_code=401)
+    return {"ok": True, "added": schedmod.import_legacy(u["id"], body.items),
+            "scheduled": schedmod.list_scheduled(u["id"])}
+@app.patch("/scheduled/{sid}")
+def scheduled_patch(sid: str, body: ScheduledPatchIn, request: Request):
+    u = _current_user(request)
+    if not u:
+        return JSONResponse({"error": "Not logged in."}, status_code=401)
+    item = schedmod.update_scheduled(u["id"], sid, paused=body.paused)
+    if not item:
+        return JSONResponse({"error": "Scheduled prompt not found."}, status_code=404)
+    return {"ok": True, "item": item}
+@app.delete("/scheduled/{sid}")
+def scheduled_delete(sid: str, request: Request):
+    u = _current_user(request)
+    if not u:
+        return JSONResponse({"error": "Not logged in."}, status_code=401)
+    if not schedmod.delete_scheduled(u["id"], sid):
+        return JSONResponse({"error": "Scheduled prompt not found."}, status_code=404)
+    return {"ok": True}
+@app.post("/scheduled/{sid}/run")
+async def scheduled_run_now(sid: str, request: Request):
+    u = _current_user(request)
+    if not u:
+        return JSONResponse({"error": "Not logged in."}, status_code=401)
+    item = next((x for x in schedmod.list_scheduled(u["id"]) if x["id"] == sid), None)
+    if not item:
+        return JSONResponse({"error": "Scheduled prompt not found."}, status_code=404)
+    async def _bg():
+        try:
+            out = await _execute_scheduled(item)
+            schedmod.add_notification(u["id"], "Scheduled task complete",
+                (out.get("summary") or item["prompt"])[:300],
+                kind="scheduled", chat_id=out.get("chat_id") or "")
+        except Exception as e:
+            schedmod.add_notification(u["id"], "Scheduled task failed",
+                f"{item['prompt'][:160]} — {str(e)[:160]}", kind="scheduled_error")
+    asyncio.create_task(_bg())
+    return {"ok": True, "status": "running"}
+@app.get("/notifications")
+def notifications_list(request: Request):
+    u = _current_user(request)
+    if not u:
+        return JSONResponse({"error": "Not logged in."}, status_code=401)
+    items, unread = schedmod.list_notifications(u["id"])
+    return {"ok": True, "notifications": items, "unread": unread}
+class NotifReadIn(BaseModel):
+    ids: list = []
+@app.post("/notifications/read")
+def notifications_read(body: NotifReadIn, request: Request):
+    u = _current_user(request)
+    if not u:
+        return JSONResponse({"error": "Not logged in."}, status_code=401)
+    schedmod.mark_notifications_read(u["id"], body.ids or None)
+    items, unread = schedmod.list_notifications(u["id"])
+    return {"ok": True, "notifications": items, "unread": unread}
 
 # --- generated file downloads (v0.7.24 file factory): owner-only ---
 from fastapi.responses import Response as _Response

@@ -143,6 +143,11 @@ def delete_account(user_id):
     c = _db()
     try:
         c.execute("DELETE FROM memories WHERE user_id=?", (user_id,))
+        for _t in ("scheduled_tasks", "notifications", "generated_files"):
+            try:
+                c.execute(f"DELETE FROM {_t} WHERE user_id=?", (user_id,))
+            except Exception:
+                pass
         c.execute("DELETE FROM user_data WHERE user_id=?", (user_id,))
         c.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
         c.execute("DELETE FROM users WHERE id=?", (user_id,))

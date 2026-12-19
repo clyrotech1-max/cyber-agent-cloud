@@ -132,3 +132,44 @@ def waitlist_plan(user_id):
         return None
     finally:
         c.close()
+
+
+def usage_periods(user_id, plan=None):
+    """Today / last-7-days / calendar-month usage from the daily
+    history keys, with derived limits (daily limit x days)."""
+    import calendar as _cal
+    from .db import connect
+    plan = plan or PLAN_BY_ID["free"]
+    lim = plan["limits"]
+    today = datetime.datetime.now(datetime.timezone.utc).date()
+    week_days = [today - datetime.timedelta(days=i) for i in range(6, -1, -1)]
+    month_days = [today.replace(day=d) for d in range(1, today.day + 1)]
+    keys = {"usage:" + d.strftime("%Y-%m-%d") for d in week_days + month_days}
+    found = {}
+    c = connect()
+    try:
+        for k in keys:
+            row = c.execute(
+                "SELECT value FROM user_data WHERE user_id=? AND key=?",
+                (user_id, k)).fetchone()
+            if row and row[0]:
+                try:
+                    v = json.loads(row[0])
+                    found[k] = {"tasks": int(v.get("tasks", 0)),
+                                "images": int(v.get("images", 0))}
+                except Exception:
+                    pass
+    finally:
+        c.close()
+
+    def agg(days, limit_days):
+        t = sum(found.get("usage:" + d.strftime("%Y-%m-%d"), {}).get("tasks", 0) for d in days)
+        i = sum(found.get("usage:" + d.strftime("%Y-%m-%d"), {}).get("images", 0) for d in days)
+        return {"tasks": t, "images": i,
+                "task_limit": lim["tasks_per_day"] * limit_days,
+                "image_limit": lim["images_per_day"] * limit_days}
+
+    days_in_month = _cal.monthrange(today.year, today.month)[1]
+    return {"today": agg([today], 1),
+            "week": agg(week_days, 7),
+            "month": agg(month_days, days_in_month)}

@@ -66,6 +66,8 @@ _SCHEMA = [
     "CREATE TABLE IF NOT EXISTS allowed_extra (domain TEXT PRIMARY KEY)",
     "CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, prompt TEXT, status TEXT, result TEXT, created TEXT)",
     "CREATE TABLE IF NOT EXISTS generated_files (id TEXT PRIMARY KEY, user_id TEXT, task_id TEXT, name TEXT, mime TEXT, size INTEGER, data_b64 TEXT, created TEXT)",
+    "CREATE TABLE IF NOT EXISTS scheduled_tasks (id TEXT PRIMARY KEY, user_id TEXT, prompt TEXT, at_ms BIGINT, repeat TEXT DEFAULT 'none', paused INTEGER DEFAULT 0, done INTEGER DEFAULT 0, last_run BIGINT, last_status TEXT DEFAULT '', last_error TEXT DEFAULT '', chat_id TEXT DEFAULT '', running INTEGER DEFAULT 0, created BIGINT, updated BIGINT)",
+    "CREATE TABLE IF NOT EXISTS notifications (id TEXT PRIMARY KEY, user_id TEXT, title TEXT, body TEXT, kind TEXT DEFAULT 'info', chat_id TEXT DEFAULT '', is_read INTEGER DEFAULT 0, created BIGINT)",
 ]
 
 
