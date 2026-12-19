@@ -291,7 +291,7 @@ def _task_rate_check(ip, daily_limit=None):
 @app.get("/health")
 def health():
     from .db import backend_name
-    return {"ok": True, "service": "cybnet-ai-cloud", "version": "0.7.20", "gemini_configured": bool(settings.gemini_api_key), "allowed_domains": settings.allowed_domains, "db": backend_name()}
+    return {"ok": True, "service": "cybnet-ai-cloud", "version": "0.7.21", "gemini_configured": bool(settings.gemini_api_key), "allowed_domains": settings.allowed_domains, "db": backend_name()}
 # --- billing / pricing (v0.7.18): plans + limits; checkout not connected
 # yet, upgrade = honest waitlist, never a fake payment success. ---
 from . import billing as billingmod

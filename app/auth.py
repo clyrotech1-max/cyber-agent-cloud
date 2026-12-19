@@ -209,6 +209,15 @@ def save_user_settings(user_id, data):
     for k in ("notifications", "profileSetupDone"):
         if k in data:
             allowed[k] = bool(data[k])
+    # Profile image: small client-resized square data URL only.
+    if isinstance(data.get("avatarImage"), str):
+        v = data["avatarImage"]
+        allowed["avatarImage"] = v if (v.startswith("data:image/") and len(v) <= 90000) else ""
+    if isinstance(data.get("avatarPreset"), str):
+        allowed["avatarPreset"] = data["avatarPreset"][:24] if data["avatarPreset"] in {
+            "mascot", "boy-cap", "girl-hair", "glasses", "hijab",
+            "beard", "curly", "bun", "robot", "cat-hood",
+        } else ""
     if isinstance(data.get("projects"), list):
         projects = []
         for p in data["projects"][:50]:
@@ -262,7 +271,12 @@ def save_user_settings(user_id, data):
                 "favorite": bool(it.get("favorite")),
                 "chatId": (str(it["chatId"])[:40] if it.get("chatId") else None),
                 "ts": it.get("ts") if isinstance(it.get("ts"), (int, float)) else None,
+                "duration": it.get("duration") if isinstance(it.get("duration"), (int, float)) and 0 < it["duration"] < 86400 else None,
+                "generated": bool(it.get("generated")),
             }
+            snip = it.get("snippet")
+            if isinstance(snip, str) and snip.strip():
+                clean["snippet"] = snip[:1200]
             for field, cap in (("thumb", 90000), ("dataUrl", 220000)):
                 v = it.get(field)
                 if isinstance(v, str) and v.startswith("data:") and len(v) <= cap and len(v) <= budget:
