@@ -69,8 +69,15 @@ _TOOL_PATTERNS = [
     r"\b(latest|breaking|live|current)\s+(news|price|rate|score|weather|update)\b",
     r"\b(aaj|aj|today).{0,20}\b(news|khabar|price|rate|weather|mausam)\b",
     r"\b(news|khabar|mausam|weather|price|rate)\b.{0,20}\b(batao|bata|check|kya\s+hai|kitna)\b",
-    # Code / files / commands
-    r"\b(write|create|build|make|banao|likho|code|script|program|function|debug|fix)\b.{0,40}\b(code|script|program|app|file|function|website|page|bot)\b",
+    # Code / files / commands - creation goes to agent loop, never fast chat
+    r"\b(write|create|build|make|generate|design|develop|banao|bana|likho|likh|code|script|program|function|debug|fix)\b.{0,50}\b(code|script|program|app|file|function|website|web\s*site|page|bot|document|doc|pdf|zip|excel|spreadsheet|presentation|ppt|resume|cv|letter|report|html|css|javascript)\b",
+    r"\b(website|web\s*site|webpage|landing\s*page|login\s*page|portfolio|dashboard)\b.{0,30}\b(banao|bana|create|build|make|likho|chahiye|do|de\s*do)\b",
+    r"\b(banao|bana\s*do|likh\s*do|create|make|build|generate|prepare|draft)\b.{0,50}\b(resume|cv|letter|report|document|presentation|slides?|spreadsheet|excel|sheet|table|plan|proposal|essay|article|blog|post|email|invoice|certificate|form|quiz|notes?)\b",
+    r"\b(zip|docx|xlsx|pptx|pdf|csv)\b.{0,30}\b(banao|bana|send|bhej|create|make|generate|do|chahiye)\b",
+    r"\b(send|bhej|bhejo|de\s*do|download)\b.{0,30}\b(zip|file|code|document|pdf)\b",
+    r"\b(resume|cv|letter|report|document|presentation|slides?|spreadsheet|excel|sheet|website|webpage|page|code|file|zip|pdf|docx|xlsx|pptx)\b.{0,30}\b(banao|bana|likho|create|make|build|generate|kro|karo|do|chahiye)\b",
+    r"^\s*(html|css|js|javascript|python|react|php)(\s+(html|css|js|javascript|python|react|php|and|aur|\+))*\s*$",
+    r"\b(plan\s+everything|khud\s+(plan|decide|soch)|apni\s+marzi|tum\s+decide|you\s+decide)\b",
     r"\b(run|execute|chalao)\b.{0,25}\b(command|code|script|program)\b",
     r"\b[\w-]+\.(py|js|ts|jsx|tsx|html|css|json|md|txt|csv|pdf|sh)\b",
     r"\b(list\s+files|read\s+file|workspace|uploads?/)\b",
@@ -86,7 +93,11 @@ _TOOL_PATTERNS = [
 ]
 
 
-def needs_tools(prompt, target=None, has_attachments=False):
+_CREATION_RE = re.compile(r"\b(website|web\s*site|webpage|login\s*page|landing|code|script|app|file|zip|document|pdf|docx|xlsx|pptx|resume|presentation|spreadsheet)\b", re.I)
+def is_creation_request(prompt):
+    return bool(_CREATION_RE.search(user_message_part(prompt) or ""))
+
+def needs_tools(prompt, target=None, has_attachments=False, history=None):
     """True -> full agent loop. False -> fast chat (one compact call).
     Attachments or an explicit target always mean tool work."""
     if has_attachments:
@@ -102,7 +113,17 @@ def needs_tools(prompt, target=None, has_attachments=False):
         return True
     if _DOMAIN_RE.search(low):
         return True
-    return any(re.search(p, low) for p in _TOOL_PATTERNS)
+    if any(re.search(p, low) for p in _TOOL_PATTERNS):
+        return True
+    # Follow-ups inside a creation conversation ("html css js",
+    # "send me if done", "bro plan everything yourself") stay in the
+    # agent loop so the work actually gets finished, not chatted about.
+    if history and len(text) <= 90:
+        recent = " ".join(str(m.get("text") or "") for m in sanitize_history(history)[-6:])
+        if _CREATION_RE.search(recent) and re.search(
+                r"\b(done|send|bhej|zip|file|code|html|css|js|plan|khud|marzi|banao|bana|likho|complete|finish|ready)\b", low):
+            return True
+    return False
 
 
 _REMEMBER_INTENT_RE = re.compile(

@@ -65,6 +65,7 @@ _SCHEMA = [
     "CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY, user_id TEXT, fact TEXT, created_at TEXT, updated_at TEXT, category TEXT DEFAULT 'fact'{seq})",
     "CREATE TABLE IF NOT EXISTS allowed_extra (domain TEXT PRIMARY KEY)",
     "CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, prompt TEXT, status TEXT, result TEXT, created TEXT)",
+    "CREATE TABLE IF NOT EXISTS generated_files (id TEXT PRIMARY KEY, user_id TEXT, task_id TEXT, name TEXT, mime TEXT, size INTEGER, data_b64 TEXT, created TEXT)",
 ]
 
 

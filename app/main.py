@@ -8,7 +8,7 @@ from .agent.runtime import AgentRuntime
 from .scan import run_full_scan, build_report
 from . import auth as authmod
 from .fastchat import needs_tools, instant_reply, login_gate_reply
-app = FastAPI(title="Avin Cloud", version="0.7.20")
+app = FastAPI(title="Avin Cloud", version="0.7.22")
 # --- security headers (P0): added to EVERY response by middleware below.
 # HSTS has no preload (Render is the only ingress; preloading a free-tier
 # custom domain is out of scope). CSP is Report-Only first: Next.js static
@@ -23,7 +23,7 @@ SECURITY_HEADERS = {
 }
 # API paths get Cache-Control: no-store (never cache auth/task/scan data).
 # Static frontend files are served from "/" and are NOT in this list.
-_API_PREFIXES = ("/tasks", "/auth", "/user", "/scan", "/allowed-domains", "/health", "/billing")
+_API_PREFIXES = ("/tasks", "/auth", "/user", "/scan", "/allowed-domains", "/health", "/billing", "/files")
 @app.middleware("http")
 async def _security_headers(request: Request, call_next):
     response = await call_next(request)
@@ -291,7 +291,7 @@ def _task_rate_check(ip, daily_limit=None):
 @app.get("/health")
 def health():
     from .db import backend_name
-    return {"ok": True, "service": "cybnet-ai-cloud", "version": "0.7.21", "gemini_configured": bool(settings.gemini_api_key), "allowed_domains": settings.allowed_domains, "db": backend_name()}
+    return {"ok": True, "service": "cybnet-ai-cloud", "version": "0.7.22", "gemini_configured": bool(settings.gemini_api_key), "allowed_domains": settings.allowed_domains, "db": backend_name()}
 # --- billing / pricing (v0.7.18): plans + limits; checkout not connected
 # yet, upgrade = honest waitlist, never a fake payment success. ---
 from . import billing as billingmod
@@ -393,7 +393,7 @@ async def create_task(request: Request):
     # the frontend renders it with zero polling. Guest uploads are NOT
     # stored - the login-gate reply asks them to re-attach after login.
     det_reply, det_login = None, False
-    if needs_tools(prompt, target, bool(uploads)):
+    if needs_tools(prompt, target, bool(uploads), history=history):
         if not u:
             det_reply = login_gate_reply(prompt, target, bool(uploads))
             det_login = det_reply is not None
@@ -500,13 +500,21 @@ def get_task(tid: str):
     # reply (in-memory on the runtime) so polling can render it live.
     partial = ""
     phase = ""
+    activity = None
+    live_steps = []
     if row[2] == "running":
         rt = runtimes.get(tid)
         if rt is not None:
             partial = getattr(rt, "partial_text", "") or ""
             phase = getattr(rt, "phase", "") or ""
+            activity = getattr(rt, "activity", None)
+            live_steps = [{"step": x.get("step"), "plan": x.get("plan"),
+                           "tool": x.get("tool"),
+                           "observation": str(x.get("observation") or "")[:300]}
+                          for x in getattr(rt, "steps", [])]
     return {"task_id": row[0], "prompt": row[1], "status": row[2],
-            "partial": partial, "phase": phase,
+            "partial": partial, "phase": phase, "activity": activity,
+            "steps": live_steps,
             "result": json.loads(row[3]) if row[3] else None}
 @app.post("/tasks/{tid}/cancel")
 def cancel_task(tid: str):
@@ -524,6 +532,21 @@ async def ws_task(ws: WebSocket, tid: str):
                 await ws.send_json({"task_id": tid, "steps": rt.steps})
             await asyncio.sleep(1)
     except WebSocketDisconnect: pass
+
+# --- generated file downloads (v0.7.22 file factory): owner-only ---
+from fastapi.responses import Response as _Response
+@app.get("/files/{fid}/download")
+def download_generated(fid: str, request: Request):
+    u = _current_user(request)
+    if not u:
+        return JSONResponse({"error": "Not logged in."}, status_code=401)
+    from .filefactory import get_file
+    f = get_file(u["id"], fid)
+    if not f:
+        return JSONResponse({"error": "File not found."}, status_code=404)
+    return _Response(content=f["data"], media_type=f["mime"], headers={
+        "Content-Disposition": f'attachment; filename="{f["name"]}"',
+        "Cache-Control": "no-store"})
 
 # --- full-page auth routes (v0.7.5): /login and /signup serve the app
 # shell; the frontend renders the branded auth page for those paths, so
