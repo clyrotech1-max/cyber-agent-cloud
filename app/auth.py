@@ -211,7 +211,7 @@ def save_user_settings(user_id, data):
             allowed[k] = data[k][:cap]
     if allowed.get("theme") not in (None, "system", "light", "dark"):
         allowed["theme"] = "system"
-    for k in ("notifications", "profileSetupDone"):
+    for k in ("notifications", "profileSetupDone", "autoSpeak"):
         if k in data:
             allowed[k] = bool(data[k])
     # Profile image: small client-resized square data URL only.
