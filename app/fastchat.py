@@ -378,18 +378,15 @@ _INSTANT_REPLIES = {
                       "ہیں، اور ایون کلائرو ٹیک سلوشنز کی پروڈکٹ ہے۔"],
     },
     "who_are_you": {
-        "en": ["I'm Avin, a top-level AI assistant powered by Clyro Tech "
-               "Solutions (Founder & CEO: Muhammad Hammad) — I chat, create "
+        "en": ["I'm Avin, a top-level AI assistant — I chat, create "
                "files and websites, browse, and get tasks done for you.",
-               "Avin here — your own AI agent by Clyro Tech Solutions, "
-               "founded by Muhammad Hammad — here to make every task easy."],
-        "roman": ["Main Avin hun — Clyro Tech Solutions ki powered AI "
-                  "assistant, Founder & CEO Muhammad Hammad. Baat cheet, "
+               "Avin here — your own AI agent, here to make every task easy."],
+        "roman": ["Main Avin hun, tumhari top-level AI assistant. Baat cheet, "
                   "files, websites, browsing, sab kaam mere zimme.",
-                  "Avin hun main, tumhara personal agent — banaya Muhammad "
-                  "Hammad ne, powered by Clyro Tech Solutions."],
-        "ur-script": ["میں ایون ہوں — کلائرو ٹیک سلوشنز کی اے آئی اسسٹنٹ، "
-                      "بانی اور سی ای او محمد حماد۔ بات چیت اور کام، سب میرے ذمے ہے۔"],
+                  "Avin hun main, tumhara personal agent — har kaam asan "
+                  "karne ke liye hazir."],
+        "ur-script": ["میں ایون ہوں، آپ کی اے آئی اسسٹنٹ۔ بات چیت اور کام، "
+                      "سب میرے ذمے ہے۔"],
     },
     "thanks": {
         "en": ["Anytime!", "You're welcome!", "Happy to help."],
