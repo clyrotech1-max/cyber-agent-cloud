@@ -290,6 +290,7 @@ _ROMAN_MARKERS = {
     "sakty", "skty", "kar", "kro", "karo", "kr", "nahi", "bhi", "aur",
     "haal", "naam", "walaikum", "assalam", "khuda", "hafiz", "allah",
     "ko", "parho", "parh", "bata", "karo", "chahiye", "chahta", "meri",
+    "kisne", "kisny", "banaya", "bnaya", "tumhe", "tumhari", "kis",
 }
 
 
@@ -317,6 +318,17 @@ _HOW = (r"(how are you|how r u|how are u|hows it going|how is it going|"
 _INSTANT_PATTERNS = [
     ("greeting", re.compile(
         rf"^{_GREETING}( avin)?( {_HOW})?( avin)?$|^{_HOW}( avin)?$")),
+    ("who_made_you", re.compile(
+        r"^(who (made|created|built|developed|owns) you|who is your "
+        r"(founder|ceo|owner|creator|maker)|your founder|founder kon hai|"
+        r"ceo kon hai|tumhe kisne banaya|tumhe kis ne banaya|"
+        r"tumhe kisny bnaya|tumhe kis ne bnaya|apko kisne banaya|"
+        r"aap ko kis ne banaya|avin kisne banaya|avin kis ne banaya|"
+        r"avin ko kisne banaya|avin ko kis ne banaya|"
+        r"tumhari company (kon si|konsi|kya) hai|kis company ke ho|"
+        r"which company (made|owns) you|who owns avin|"
+        r"تمہیں کس نے بنایا|آپ کو کس نے بنایا|تمہارا بانی کون ہے)"
+        r"( avin)?$")),
     ("who_are_you", re.compile(
         r"^(who are you|what are you|tum kon ho|tum kaun ho|aap kon hain|"
         r"ap kon ho|aap kaun hain|tumhara naam kya hai|apka naam kya hai|"
@@ -354,16 +366,30 @@ _INSTANT_REPLIES = {
         "ur-script": ["وعلیکم السلام! میں ٹھیک ہوں، شکریہ۔ بتائیے، کیا کام ہے؟",
                       "سلام! سب ٹھیک ہے۔ آج کیا مدد کروں؟"],
     },
+    "who_made_you": {
+        "en": ["I was created by Muhammad Hammad, Founder & CEO of Avin. "
+               "Avin is powered by Clyro Tech Solutions — built to make "
+               "every task easy for everyone."],
+        "roman": ["Mujhe Muhammad Hammad ne banaya hai — wo Avin ke "
+                  "Founder & CEO hain, aur Avin Clyro Tech Solutions ki "
+                  "powered product hai. Mission simple hai: har bande ka "
+                  "har kaam asan."],
+        "ur-script": ["مجھے محمد حماد نے بنایا ہے — وہ ایون کے بانی اور سی ای او "
+                      "ہیں، اور ایون کلائرو ٹیک سلوشنز کی پروڈکٹ ہے۔"],
+    },
     "who_are_you": {
-        "en": ["I'm Avin, your personal cloud agent — I can chat, remember "
-               "what matters to you, check your websites, and get tasks done.",
-               "Avin here — your own AI agent for chat, tasks, and keeping "
-               "track of your things."],
-        "roman": ["Main Avin hun, tumhara apna cloud agent — baat cheet, "
-                  "kaam, aur tumhari cheezein yaad rakhna, sab mere zimme.",
-                  "Avin hun main — tumhara personal agent. Chat bhi, kaam bhi."],
-        "ur-script": ["میں ایون ہوں، آپ کا اپنا کلاؤڈ ایجنٹ — بات چیت، کام، "
-                      "اور آپ کی چیزیں یاد رکھنا میرے ذمے ہے۔"],
+        "en": ["I'm Avin, a top-level AI assistant powered by Clyro Tech "
+               "Solutions (Founder & CEO: Muhammad Hammad) — I chat, create "
+               "files and websites, browse, and get tasks done for you.",
+               "Avin here — your own AI agent by Clyro Tech Solutions, "
+               "founded by Muhammad Hammad — here to make every task easy."],
+        "roman": ["Main Avin hun — Clyro Tech Solutions ki powered AI "
+                  "assistant, Founder & CEO Muhammad Hammad. Baat cheet, "
+                  "files, websites, browsing, sab kaam mere zimme.",
+                  "Avin hun main, tumhara personal agent — banaya Muhammad "
+                  "Hammad ne, powered by Clyro Tech Solutions."],
+        "ur-script": ["میں ایون ہوں — کلائرو ٹیک سلوشنز کی اے آئی اسسٹنٹ، "
+                      "بانی اور سی ای او محمد حماد۔ بات چیت اور کام، سب میرے ذمے ہے۔"],
     },
     "thanks": {
         "en": ["Anytime!", "You're welcome!", "Happy to help."],
