@@ -8,7 +8,7 @@ from .agent.runtime import AgentRuntime
 from .scan import run_full_scan, build_report
 from . import auth as authmod
 from .fastchat import needs_tools, instant_reply, login_gate_reply
-app = FastAPI(title="Avin Cloud", version="0.7.27")
+app = FastAPI(title="Avin Cloud", version="0.7.28")
 # --- security headers (P0): added to EVERY response by middleware below.
 # HSTS has no preload (Render is the only ingress; preloading a free-tier
 # custom domain is out of scope). CSP is Report-Only first: Next.js static
@@ -18,12 +18,12 @@ SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
     "Referrer-Policy": "strict-origin-when-cross-origin",
-    "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()",
-    "Content-Security-Policy-Report-Only": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'; upgrade-insecure-requests",
+    "Permissions-Policy": "camera=(), microphone=(self), geolocation=(), payment=(), usb=(), interest-cohort=()",
+    "Content-Security-Policy-Report-Only": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; media-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'; upgrade-insecure-requests",
 }
 # API paths get Cache-Control: no-store (never cache auth/task/scan data).
 # Static frontend files are served from "/" and are NOT in this list.
-_API_PREFIXES = ("/tasks", "/auth", "/user", "/scan", "/allowed-domains", "/health", "/billing", "/files", "/scheduled", "/notifications", "/browser")
+_API_PREFIXES = ("/tasks", "/auth", "/user", "/scan", "/allowed-domains", "/health", "/billing", "/files", "/scheduled", "/notifications", "/browser", "/tts")
 @app.middleware("http")
 async def _security_headers(request: Request, call_next):
     response = await call_next(request)
@@ -291,7 +291,26 @@ def _task_rate_check(ip, daily_limit=None):
 @app.get("/health")
 def health():
     from .db import backend_name
-    return {"ok": True, "service": "cybnet-ai-cloud", "version": "0.7.27", "gemini_configured": bool(settings.gemini_api_key), "allowed_domains": settings.allowed_domains, "db": backend_name()}
+    return {"ok": True, "service": "cybnet-ai-cloud", "version": "0.7.28", "gemini_configured": bool(settings.gemini_api_key), "allowed_domains": settings.allowed_domains, "db": backend_name()}
+
+# --- natural read-aloud (v0.7.28): Gemini TTS on the existing key,
+# login-gated + rate-limited; frontend falls back to browser voice on
+# any 502, so the speaker button always works. ---
+class TtsIn(BaseModel):
+    text: str = ""
+    lang: str = "auto"
+@app.post("/tts")
+async def tts_read(body: TtsIn, request: Request):
+    u = _current_user(request)
+    if not u:
+        return JSONResponse({"error": "Not logged in.", "code": "login_required"}, status_code=401)
+    from .tts import synthesize, TTSError
+    from fastapi.responses import Response
+    try:
+        wav = await synthesize(body.text, body.lang, user_id=str(u["id"]))
+    except TTSError as e:
+        return JSONResponse({"error": str(e), "code": "tts_unavailable"}, status_code=502)
+    return Response(content=wav, media_type="audio/wav")
 # --- billing / pricing (v0.7.18): plans + limits; checkout not connected
 # yet, upgrade = honest waitlist, never a fake payment success. ---
 from . import billing as billingmod
