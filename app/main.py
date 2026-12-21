@@ -291,7 +291,9 @@ def _task_rate_check(ip, daily_limit=None):
 @app.get("/health")
 def health():
     from .db import backend_name
-    return {"ok": True, "service": "cybnet-ai-cloud", "version": "0.8.0", "gemini_configured": bool(settings.gemini_api_key), "allowed_domains": settings.allowed_domains, "db": backend_name()}
+    from .browser import browser_engine
+    from .local_browser import chromium_binary
+    return {"ok": True, "service": "cybnet-ai-cloud", "version": "0.8.0", "gemini_configured": bool(settings.gemini_api_key), "allowed_domains": settings.allowed_domains, "db": backend_name(), "browser_engine": browser_engine(), "local_chromium": bool(chromium_binary())}
 
 # --- natural read-aloud (v0.7.28): Gemini TTS on the existing key,
 # login-gated + rate-limited; frontend falls back to browser voice on

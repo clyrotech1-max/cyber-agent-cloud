@@ -290,7 +290,7 @@ class BrowserSession:
                     return await self.open(l["url"])
         if re.match(r"^(https?://|[\w-]+(\.[\w-]+)+)", t):
             return await self.open(t)
-        if self.current and cf_browser_configured():
+        if self.current and real_browser_available():
             return self._set(await browser_open_real(self.current["url"], "click", t))
         return {"error": f"No link matching '{t}' on the current page. "
                          "Use browser_open with a URL or browser_search."}
@@ -464,18 +464,74 @@ async def cf_browser_snapshot(url, action="", target="", text="", _transport=Non
     _cf_cache[cache_key] = (_time.time(), dict(snap))
     return snap
 
+# --- Local Chromium engine (Railway/VPS, no daily limit) ---
+# BROWSER_ENGINE=local      -> local Chromium, Cloudflare fallback
+# BROWSER_ENGINE=cloudflare -> Cloudflare only (Render behaviour)
+# BROWSER_ENGINE=auto/unset -> local if a Chromium binary exists,
+#                              else Cloudflare, else server snapshot
+from .local_browser import chromium_binary, local_snapshot
+
+def browser_engine():
+    eng = os.environ.get("BROWSER_ENGINE", "auto").strip().lower()
+    return eng if eng in ("local", "cloudflare", "auto") else "auto"
+
+def real_browser_available():
+    eng = browser_engine()
+    if eng == "cloudflare":
+        return cf_browser_configured()
+    return bool(chromium_binary()) or cf_browser_configured()
+
+async def local_browser_snapshot(url, action="", target="", text=""):
+    """Real local Chromium snapshot or {error, code}. Never raises."""
+    u = normalize_url(url)
+    host = urlparse(u).hostname or ""
+    try:
+        await _validate_host(host)
+    except Exception as e:
+        return {"error": f"FETCH BLOCKED: {e}", "code": "SSRF_BLOCKED", "url": u}
+    result = await local_snapshot(u, _action_script(action, target, text))
+    if result.get("error"):
+        result.setdefault("url", u)
+        return result
+    snap = parse_page(result["url"], 200, "text/html",
+                      result["html"].encode("utf-8", "replace"))
+    if "[avin-click-miss]" in snap["title"] or "[avin-type-miss]" in snap["title"]:
+        return {"error": f"No element matching '{target}' on the page.",
+                "code": "ELEMENT_NOT_FOUND", "url": u}
+    snap["engine"] = "chromium-local"
+    snap["note"] = ""
+    shot = result.get("screenshot_b64") or ""
+    if shot and len(shot) <= 2_200_000:
+        snap["screenshot"] = "data:image/jpeg;base64," + shot
+    return snap
+
 async def browser_open_real(url, action="", target="", text=""):
-    """Real Chromium first, honest fallback to server snapshot."""
-    snap = await cf_browser_snapshot(url, action, target, text)
-    if not snap.get("error"):
-        return snap
-    if snap.get("code") in ("ELEMENT_NOT_FOUND", "SSRF_BLOCKED"):
-        return snap
+    """Real Chromium first (local and/or Cloudflare per BROWSER_ENGINE),
+    honest fallback to server snapshot."""
+    eng = browser_engine()
+    errors = []
+    if eng in ("local", "auto") and (eng == "local" or chromium_binary()):
+        snap = await local_browser_snapshot(url, action, target, text)
+        if not snap.get("error"):
+            return snap
+        if snap.get("code") in ("ELEMENT_NOT_FOUND", "SSRF_BLOCKED"):
+            return snap
+        errors.append(snap)  # local failed -> Cloudflare fallback
+    if eng in ("cloudflare", "auto", "local"):
+        snap = await cf_browser_snapshot(url, action, target, text)
+        if not snap.get("error"):
+            return snap
+        if snap.get("code") in ("ELEMENT_NOT_FOUND", "SSRF_BLOCKED"):
+            return snap
+        errors.append(snap)
     fallback = await browser_open(url)
     if fallback.get("error"):
         return fallback
     fallback["engine"] = "snapshot-fallback"
-    fallback["browserError"] = {"code": snap.get("code", ""), "message": snap["error"]}
+    if errors:
+        last = errors[-1]
+        fallback["browserError"] = {"code": last.get("code", ""),
+                                    "message": last["error"]}
     fallback["note"] = ((fallback.get("note") or "") +
                         " Real Chromium unavailable right now - showing rendered-content fallback.").strip()
     return fallback
