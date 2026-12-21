@@ -7,3 +7,4 @@ pypdf==7.0.0
 python-multipart==0.0.33
 psycopg[binary]>=3.2,<4
 Pillow>=10,<12
+websockets>=12,<16

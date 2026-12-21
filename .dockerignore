@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+data/
+test_*.py
+live_img_test.py
+allowlist-snapshot-*.json
+README*.md
+docker-compose.yml
+render.yaml
+.git/
