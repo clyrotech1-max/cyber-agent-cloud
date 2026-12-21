@@ -8,7 +8,7 @@ from .agent.runtime import AgentRuntime
 from .scan import run_full_scan, build_report
 from . import auth as authmod
 from .fastchat import needs_tools, instant_reply, login_gate_reply
-app = FastAPI(title="Avin Cloud", version="0.7.31")
+app = FastAPI(title="Avin Cloud", version="0.8.0")
 # --- security headers (P0): added to EVERY response by middleware below.
 # HSTS has no preload (Render is the only ingress; preloading a free-tier
 # custom domain is out of scope). CSP is Report-Only first: Next.js static
@@ -23,7 +23,7 @@ SECURITY_HEADERS = {
 }
 # API paths get Cache-Control: no-store (never cache auth/task/scan data).
 # Static frontend files are served from "/" and are NOT in this list.
-_API_PREFIXES = ("/tasks", "/auth", "/user", "/scan", "/allowed-domains", "/health", "/billing", "/files", "/scheduled", "/notifications", "/browser", "/tts")
+_API_PREFIXES = ("/tasks", "/auth", "/user", "/scan", "/allowed-domains", "/health", "/billing", "/files", "/scheduled", "/notifications", "/browser", "/tts", "/trading", "/cyber")
 @app.middleware("http")
 async def _security_headers(request: Request, call_next):
     response = await call_next(request)
@@ -291,7 +291,7 @@ def _task_rate_check(ip, daily_limit=None):
 @app.get("/health")
 def health():
     from .db import backend_name
-    return {"ok": True, "service": "cybnet-ai-cloud", "version": "0.7.31", "gemini_configured": bool(settings.gemini_api_key), "allowed_domains": settings.allowed_domains, "db": backend_name()}
+    return {"ok": True, "service": "cybnet-ai-cloud", "version": "0.8.0", "gemini_configured": bool(settings.gemini_api_key), "allowed_domains": settings.allowed_domains, "db": backend_name()}
 
 # --- natural read-aloud (v0.7.28): Gemini TTS on the existing key,
 # login-gated + rate-limited; frontend falls back to browser voice on
@@ -694,8 +694,8 @@ async def browser_open_ep(body: BrowserIn, request: Request):
     u = _current_user(request)
     if not u:
         return JSONResponse({"error": "Not logged in."}, status_code=401)
-    from .browser import browser_open
-    snap = await browser_open(body.url)
+    from .browser import browser_open_real
+    snap = await browser_open_real(body.url)
     if snap.get("error"):
         return JSONResponse({"ok": False, "error": snap["error"], "url": snap.get("url", body.url)}, status_code=400)
     return {"ok": True, "browser": snap}
@@ -724,6 +724,173 @@ def download_generated(fid: str, request: Request):
     return _Response(content=f["data"], media_type=f["mime"], headers={
         "Content-Disposition": f'attachment; filename="{f["name"].rsplit("/",1)[-1]}"',
         "Cache-Control": "no-store"})
+
+
+# --- Trading Terminal (paper) + Cyber Dashboard (v0.8.0) ---
+from . import trading as trademod
+from . import cyber as cybermod
+class TradeIn(BaseModel):
+    symbol: str = ""; side: str = ""; usd: float = 0; qty: float = 0; note: str = ""
+class JournalIn(BaseModel):
+    title: str = ""; body: str = ""
+class StrategyIn(BaseModel):
+    symbol: str = "BTCUSDT"; text: str = ""
+class CyberIn(BaseModel):
+    host: str = ""; url: str = ""; deep: bool = False
+class BrowserActionIn(BaseModel):
+    url: str = ""; action: str = ""; target: str = ""; text: str = ""
+
+@app.get("/trading/market")
+async def trading_market(request: Request):
+    if not _current_user(request):
+        return JSONResponse({"error": "Not logged in."}, status_code=401)
+    return {"ok": True, "market": await trademod.market_overview(), "paper": True,
+            "note": "Live public prices. Paper trading only - no real money, no profit guarantee."}
+@app.get("/trading/candles/{symbol}")
+async def trading_candles(symbol: str, request: Request, interval: str = "1h"):
+    if not _current_user(request):
+        return JSONResponse({"error": "Not logged in."}, status_code=401)
+    try:
+        d = await trademod.fetch_candles(symbol, interval, 200)
+    except Exception as e:
+        return JSONResponse({"error": str(e)[:200]}, status_code=502)
+    return {"ok": True, **d, "analysis": trademod.analyze(d["candles"], d["symbol"])}
+@app.get("/trading/account")
+async def trading_account(request: Request):
+    u = _current_user(request)
+    if not u:
+        return JSONResponse({"error": "Not logged in."}, status_code=401)
+    prices = {}
+    st = trademod.account_state(u["id"])
+    for p in st["positions"]:
+        try:
+            d = await trademod.fetch_candles(p["symbol"], "1h", 5)
+            prices[p["symbol"]] = d["candles"][-1]["c"]
+        except Exception:
+            pass
+    return {"ok": True, "account": trademod.account_state(u["id"], prices)}
+@app.post("/trading/trade")
+async def trading_trade(body: TradeIn, request: Request):
+    u = _current_user(request)
+    if not u:
+        return JSONResponse({"error": "Not logged in."}, status_code=401)
+    try:
+        d = await trademod.fetch_candles(body.symbol, "1h", 5)
+        price = d["candles"][-1]["c"]
+        trade = trademod.place_trade(u["id"], body.symbol, body.side,
+                                     usd=body.usd or None, qty=body.qty or None,
+                                     price=price, note=body.note)
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    except Exception as e:
+        return JSONResponse({"error": str(e)[:200]}, status_code=502)
+    return {"ok": True, "trade": trade,
+            "account": trademod.account_state(u["id"], {body.symbol.upper(): price})}
+@app.post("/trading/reset")
+def trading_reset(request: Request):
+    u = _current_user(request)
+    if not u:
+        return JSONResponse({"error": "Not logged in."}, status_code=401)
+    trademod.reset_account(u["id"])
+    return {"ok": True, "account": trademod.account_state(u["id"])}
+@app.post("/trading/journal")
+def trading_journal_add(body: JournalIn, request: Request):
+    u = _current_user(request)
+    if not u:
+        return JSONResponse({"error": "Not logged in."}, status_code=401)
+    try:
+        item = trademod.add_journal(u["id"], body.title, body.body)
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    return {"ok": True, "item": item, "insights": trademod.journal_insights(u["id"])}
+@app.get("/trading/journal/insights")
+def trading_journal_insights(request: Request):
+    u = _current_user(request)
+    if not u:
+        return JSONResponse({"error": "Not logged in."}, status_code=401)
+    return {"ok": True, **trademod.journal_insights(u["id"])}
+@app.post("/trading/strategy/backtest")
+async def trading_backtest(body: StrategyIn, request: Request):
+    u = _current_user(request)
+    if not u:
+        return JSONResponse({"error": "Not logged in."}, status_code=401)
+    rules = trademod.parse_strategy(body.text)
+    try:
+        d = await trademod.fetch_candles(body.symbol, "1d", 500)
+    except Exception as e:
+        return JSONResponse({"error": str(e)[:200]}, status_code=502)
+    return {"ok": True, "symbol": d["symbol"], "source": d["source"],
+            "rules": rules, "result": trademod.backtest(d["candles"], rules)}
+
+@app.post("/cyber/health")
+async def cyber_health(body: CyberIn, request: Request):
+    u = _current_user(request)
+    if not u:
+        return JSONResponse({"error": "Not logged in."}, status_code=401)
+    try:
+        health = await cybermod.public_health(body.host or body.url)
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    except Exception as e:
+        return JSONResponse({"error": f"Check failed: {str(e)[:160]}"}, status_code=502)
+    deep = None
+    allowed = _allowed(health["host"], all_allowed_domains())
+    if body.deep:
+        if allowed:
+            try:
+                deep = await run_full_scan(health["host"])
+            except Exception as e:
+                deep = {"error": str(e)[:160], "findings": []}
+        else:
+            deep = {"blocked": True, "findings": [],
+                    "error": "Deep scan only runs on your allowlisted domains. Add it in Settings > Allowed Domains if it is yours."}
+    report = cybermod.report_text(health, deep)
+    c = db()
+    try:
+        c.execute("INSERT INTO cyber_checks (id,user_id,host,score,grade,report,created) VALUES (?,?,?,?,?,?,?)",
+                  (uuid.uuid4().hex[:16], u["id"], health["host"], health["score"],
+                   health["grade"], report, int(time.time())))
+        c.commit()
+    finally:
+        c.close()
+    if health["score"] < 60 or (health["ssl"].get("daysLeft", 99) < 21):
+        schedmod.add_notification(u["id"], f"Cyber alert: {health['host']}",
+            f"Security score {health['score']}/100 (Grade {health['grade']}). Open Cyber Dashboard for fixes.",
+            kind="cyber")
+    return {"ok": True, "health": health, "deep": deep, "report": report,
+            "deepAllowed": allowed}
+@app.get("/cyber/history")
+def cyber_history(request: Request):
+    u = _current_user(request)
+    if not u:
+        return JSONResponse({"error": "Not logged in."}, status_code=401)
+    c = db()
+    try:
+        rows = c.execute("SELECT id,host,score,grade,created FROM cyber_checks WHERE user_id=? ORDER BY created DESC LIMIT 30",
+                         (u["id"],)).fetchall()
+    finally:
+        c.close()
+    return {"ok": True, "checks": [{"id": r[0], "host": r[1], "score": r[2],
+                                    "grade": r[3], "created": r[4]} for r in rows]}
+@app.post("/cyber/phishing")
+def cyber_phishing(body: CyberIn, request: Request):
+    if not _current_user(request):
+        return JSONResponse({"error": "Not logged in."}, status_code=401)
+    if not (body.url or body.host):
+        return JSONResponse({"error": "Paste a link to check."}, status_code=400)
+    return {"ok": True, "result": cybermod.phishing_check(body.url or body.host)}
+@app.post("/browser/action")
+async def browser_action_ep(body: BrowserActionIn, request: Request):
+    u = _current_user(request)
+    if not u:
+        return JSONResponse({"error": "Not logged in."}, status_code=401)
+    if body.action not in ("click", "type", "scroll", ""):
+        return JSONResponse({"error": "Unknown browser action."}, status_code=400)
+    from .browser import browser_open_real
+    snap = await browser_open_real(body.url, body.action, body.target, body.text)
+    if snap.get("error"):
+        return JSONResponse({"ok": False, "error": snap["error"], "url": snap.get("url", body.url)}, status_code=400)
+    return {"ok": True, "browser": snap}
 
 # --- full-page auth routes (v0.7.5): /login and /signup serve the app
 # shell; the frontend renders the branded auth page for those paths, so

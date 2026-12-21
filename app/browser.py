@@ -275,7 +275,7 @@ class BrowserSession:
         return snap
 
     async def open(self, url):
-        return self._set(await browser_open(url))
+        return self._set(await browser_open_real(url))
 
     async def click(self, target):
         """Click by link text, index (1-based), or URL."""
@@ -290,6 +290,8 @@ class BrowserSession:
                     return await self.open(l["url"])
         if re.match(r"^(https?://|[\w-]+(\.[\w-]+)+)", t):
             return await self.open(t)
+        if self.current and cf_browser_configured():
+            return self._set(await browser_open_real(self.current["url"], "click", t))
         return {"error": f"No link matching '{t}' on the current page. "
                          "Use browser_open with a URL or browser_search."}
 
@@ -303,6 +305,12 @@ class BrowserSession:
                 "text": text[:MAX_TEXT], "links": links[:MAX_LINKS],
                 "forms": [], "note": "", "truncated": False}
         return self._set(snap)
+
+    async def action(self, action, target="", text=""):
+        if not self.current:
+            return {"error": "No page open. Use browser_open first."}
+        return self._set(await browser_open_real(
+            self.current["url"], action, target, text))
 
     async def submit(self, fields, form_index=0):
         if not self.current or not self.current.get("forms"):
@@ -329,6 +337,8 @@ def snapshot_for_agent(snap):
              f"Status: {snap['status']}"]
     if snap.get("note"):
         lines.append("NOTE: " + snap["note"])
+    if snap.get("engine"):
+        lines.append("Engine: " + snap["engine"] + (" (real screenshot in card)" if snap.get("screenshot") else ""))
     lines.append("Content:\n" + (snap["text"][:4000] or "(no readable text)"))
     if snap.get("links"):
         lines.append("Links (browser_click by number or text):")
@@ -341,3 +351,131 @@ def snapshot_for_agent(snap):
                               if x["type"] not in ("submit", "button", "hidden"))
             lines.append(f"form {i}: {f['method'].upper()} {f['action']} fields: {names}")
     return "\n".join(lines)
+
+# --- Real Chromium via Cloudflare Browser Run Quick Actions (v0.8.0) ---
+# POST /accounts/<id>/browser-run/snapshot {url, formats:[content,screenshot]}
+# returns rendered HTML + base64 screenshot from a real headless Chrome.
+# Needs token permission "Browser Run - Edit". Existing Workers AI token
+# may NOT have it: then CF returns 403 and we report code
+# CF_BROWSER_PERMISSION so the token can be updated. Fallback is the
+# server-side snapshot above. Free tier ~10 min browser/day, so results
+# are cached per URL for 5 minutes.
+import os, json, time as _time
+_cf_cache = {}
+CF_ERROR_CODES = {401: "CF_BROWSER_AUTH", 403: "CF_BROWSER_PERMISSION",
+                  429: "CF_BROWSER_QUOTA"}
+
+def _cf_creds():
+    return (os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip(),
+            os.environ.get("CLOUDFLARE_API_TOKEN", "").strip())
+
+def cf_browser_configured():
+    a, t = _cf_creds()
+    return bool(a and t)
+
+def _action_script(action, target="", text=""):
+    """JS injected via addScriptTag to click/type/scroll in real Chrome
+    before the screenshot is captured. Values are JSON-escaped."""
+    tgt, txt = json.dumps(str(target or "")), json.dumps(str(text or ""))
+    if action == "scroll":
+        return f"window.scrollTo(0, {int(text) if str(text).isdigit() else 800});"
+    if action == "click":
+        return (f"(()=>{{const t={tgt}.toLowerCase();"
+                "const els=[...document.querySelectorAll('a,button,[role=button],input[type=submit]')];"
+                "const el=els.find(e=>(e.innerText||e.value||'').trim().toLowerCase().includes(t))"
+                "||document.querySelector(t); if(el){el.scrollIntoView(); el.click();}else{document.title+=' [avin-click-miss]';}})();")
+    if action == "type":
+        return (f"(()=>{{const el=document.querySelector({tgt})||"
+                "document.querySelector('input[type=search],input[type=text],input:not([type]),textarea');"
+                f"if(el){{el.focus(); el.value={txt};"
+                "el.dispatchEvent(new Event('input',{bubbles:true}));"
+                "el.dispatchEvent(new Event('change',{bubbles:true}));}else{document.title+=' [avin-type-miss]';}})();")
+    return ""
+
+async def cf_browser_snapshot(url, action="", target="", text="", _transport=None):
+    """Real Chromium snapshot or {error, code}. Never raises."""
+    account, token = _cf_creds()
+    if not account or not token:
+        return {"error": "Cloudflare Browser Run not configured (env missing).",
+                "code": "CF_BROWSER_NOT_CONFIGURED"}
+    u = normalize_url(url)
+    # SSRF guard: same host validation as fetch before handing URL to CF
+    host = urlparse(u).hostname or ""
+    try:
+        await _validate_host(host)
+    except Exception as e:
+        return {"error": f"FETCH BLOCKED: {e}", "code": "SSRF_BLOCKED", "url": u}
+    cache_key = (u, action, target, text)
+    hit = _cf_cache.get(cache_key)
+    if hit and _time.time() - hit[0] < 300:
+        return dict(hit[1])
+    body = {"url": u, "formats": ["content", "screenshot"],
+            "viewport": {"width": 1280, "height": 800},
+            "gotoOptions": {"waitUntil": "networkidle2", "timeout": 30000},
+            "screenshotOptions": {"type": "jpeg", "quality": 72}}
+    script = _action_script(action, target, text)
+    if script:
+        body["addScriptTag"] = [{"content": script}]
+    api = (f"https://api.cloudflare.com/client/v4/accounts/{account}"
+           "/browser-run/snapshot")
+    try:
+        async with httpx.AsyncClient(trust_env=False, proxy=_PROXY,
+                                     timeout=60.0, transport=_transport) as c:
+            r = await c.post(api, json=body, headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json"})
+    except Exception as e:
+        return {"error": f"Cloudflare Browser Run unreachable: {type(e).__name__}",
+                "code": "CF_BROWSER_NETWORK", "url": u}
+    if r.status_code != 200:
+        code = CF_ERROR_CODES.get(r.status_code, f"CF_BROWSER_HTTP_{r.status_code}")
+        detail = ""
+        try:
+            errs = (r.json() or {}).get("errors") or []
+            detail = "; ".join(str(e.get("message", "")) for e in errs)[:200]
+        except Exception:
+            pass
+        hint = (" Token needs 'Browser Run - Edit' permission - update "
+                "CLOUDFLARE_API_TOKEN." if code == "CF_BROWSER_PERMISSION" else
+                " Free browser minutes may be exhausted for today."
+                if code == "CF_BROWSER_QUOTA" else "")
+        return {"error": f"Cloudflare Browser Run HTTP {r.status_code}. {detail}{hint}".strip(),
+                "code": code, "url": u}
+    try:
+        result = (r.json() or {}).get("result") or {}
+    except Exception:
+        return {"error": "Cloudflare returned unreadable data.",
+                "code": "CF_BROWSER_BAD_RESPONSE", "url": u}
+    html = result.get("content") or ""
+    shot = result.get("screenshot") or ""
+    snap = parse_page(u, 200, "text/html", html.encode("utf-8", "replace"))
+    if "[avin-click-miss]" in snap["title"] or "[avin-type-miss]" in snap["title"]:
+        return {"error": f"No element matching '{target}' on the page.",
+                "code": "ELEMENT_NOT_FOUND", "url": u}
+    snap["engine"] = "chromium"
+    snap["note"] = ""
+    if shot:
+        raw = shot.split(",", 1)[-1] if shot.startswith("data:") else shot
+        if len(raw) <= 2_200_000:
+            snap["screenshot"] = "data:image/jpeg;base64," + raw
+    ms = r.headers.get("x-browser-ms-used")
+    if ms:
+        snap["browserMs"] = ms
+    _cf_cache[cache_key] = (_time.time(), dict(snap))
+    return snap
+
+async def browser_open_real(url, action="", target="", text=""):
+    """Real Chromium first, honest fallback to server snapshot."""
+    snap = await cf_browser_snapshot(url, action, target, text)
+    if not snap.get("error"):
+        return snap
+    if snap.get("code") in ("ELEMENT_NOT_FOUND", "SSRF_BLOCKED"):
+        return snap
+    fallback = await browser_open(url)
+    if fallback.get("error"):
+        return fallback
+    fallback["engine"] = "snapshot-fallback"
+    fallback["browserError"] = {"code": snap.get("code", ""), "message": snap["error"]}
+    fallback["note"] = ((fallback.get("note") or "") +
+                        " Real Chromium unavailable right now - showing rendered-content fallback.").strip()
+    return fallback
