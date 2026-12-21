@@ -410,9 +410,9 @@ async def cf_browser_snapshot(url, action="", target="", text="", _transport=Non
     if hit and _time.time() - hit[0] < 300:
         return dict(hit[1])
     body = {"url": u, "formats": ["content", "screenshot"],
-            "viewport": {"width": 1280, "height": 800},
-            "gotoOptions": {"waitUntil": "networkidle2", "timeout": 30000},
-            "screenshotOptions": {"type": "jpeg", "quality": 72}}
+            "viewport": {"width": 1024, "height": 640},
+            "gotoOptions": {"waitUntil": "load", "timeout": 20000},
+            "screenshotOptions": {"type": "jpeg", "quality": 55}}
     script = _action_script(action, target, text)
     if script:
         body["addScriptTag"] = [{"content": script}]
@@ -420,7 +420,7 @@ async def cf_browser_snapshot(url, action="", target="", text="", _transport=Non
            "/browser-run/snapshot")
     try:
         async with httpx.AsyncClient(trust_env=False, proxy=_PROXY,
-                                     timeout=60.0, transport=_transport) as c:
+                                     timeout=30.0, transport=_transport) as c:
             r = await c.post(api, json=body, headers={
                 "Authorization": f"Bearer {token}",
                 "Content-Type": "application/json"})
